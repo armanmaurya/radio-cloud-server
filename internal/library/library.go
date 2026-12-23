@@ -1,0 +1,302 @@
+// Package library keeps each user's stations in sync between their devices.
+// The rules are described in docs/design.md, step 2.
+package library
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+const (
+	maxChanges  = 500
+	maxStations = 2_000
+	maxRows     = 10_000 // stations plus removed markers
+)
+
+// Reasons for refusing a change.
+const (
+	ReasonInvalid     = "invalid"
+	ReasonLibraryFull = "library_full"
+)
+
+var (
+	ErrInvalidRequest = errors.New("invalid sync request")
+	// ErrSignedOut means the account or session was deleted in the meantime.
+	ErrSignedOut = errors.New("signed out")
+)
+
+// Request is what a device sends.
+type Request struct {
+	Since   int64             `json:"since"` // the last version it has seen
+	Batch   int64             `json:"batch"` // counts up from 1 in each session
+	Changes []json.RawMessage `json:"changes"`
+}
+
+// Result is what changed in the account after Request.Since, and what became
+// of the device's own changes.
+type Result struct {
+	Version   int64      `json:"version"`
+	Full      bool       `json:"full"` // Stations is the whole library
+	Stations  []Entry    `json:"stations"`
+	Removed   []string   `json:"removed"`
+	Conflicts []Conflict `json:"conflicts"`
+	Refused   []Refusal  `json:"refused"`
+}
+
+// Entry is a station in the user's library.
+type Entry struct {
+	ID       string    `json:"id"`
+	Station  Station   `json:"station"`
+	Position string    `json:"position"`
+	AddedAt  time.Time `json:"added_at"`
+}
+
+// Conflict is a change that was not applied, because another device changed the
+// same thing first. The user has to choose. Field is a detail of the station,
+// "position", or "removed" with true for the side that removed the station.
+type Conflict struct {
+	ID      string `json:"id"`
+	Field   string `json:"field"`
+	Account any    `json:"account"`
+	Device  any    `json:"device"`
+}
+
+// Refusal is a change that cannot be applied as it is.
+type Refusal struct {
+	Index  int    `json:"index"` // its place in Request.Changes
+	ID     string `json:"id"`
+	Op     string `json:"op"`
+	Reason string `json:"reason"`
+}
+
+// Service syncs libraries. It is safe for concurrent use.
+type Service struct {
+	db *pgxpool.Pool
+}
+
+func NewService(db *pgxpool.Pool) *Service {
+	return &Service{db: db}
+}
+
+// Sync applies a device's changes and returns what it has missed.
+func (s *Service) Sync(ctx context.Context, userID, sessionID string, req Request) (Result, error) {
+	if req.Since < 0 || len(req.Changes) > maxChanges || (len(req.Changes) > 0 && req.Batch < 1) {
+		return Result{}, ErrInvalidRequest
+	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return Result{}, fmt.Errorf("sync: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	// Locking the user makes syncs for one account take turns.
+	var version, lastBatch int64
+	err = tx.QueryRow(ctx, `SELECT library_version FROM users WHERE id = $1 FOR UPDATE`, userID).Scan(&version)
+	if err == nil {
+		err = tx.QueryRow(ctx, `SELECT last_batch FROM sessions WHERE id = $1 AND user_id = $2`,
+			sessionID, userID).Scan(&lastBatch)
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Result{}, ErrSignedOut
+	}
+	if err != nil {
+		return Result{}, fmt.Errorf("lock library: %w", err)
+	}
+
+	// A version from the future means the database was restored from a backup.
+	if req.Since > version {
+		req.Since = 0
+	}
+
+	result := Result{Refused: []Refusal{}, Conflicts: []Conflict{}}
+	if len(req.Changes) > 0 {
+		a, err := applyChanges(ctx, tx, userID, req, req.Batch <= lastBatch)
+		if err != nil {
+			return Result{}, err
+		}
+		if !a.repeat {
+			if version, err = save(ctx, tx, userID, sessionID, req.Batch, version, a.rows); err != nil {
+				return Result{}, err
+			}
+		}
+		result.Refused = append(result.Refused, a.refused...)
+		result.Conflicts = append(result.Conflicts, a.sortedConflicts()...)
+	}
+
+	result.Version, result.Full = version, req.Since == 0
+	if err := readSince(ctx, tx, userID, req.Since, &result); err != nil {
+		return Result{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Result{}, fmt.Errorf("sync: %w", err)
+	}
+	return result, nil
+}
+
+func applyChanges(ctx context.Context, tx pgx.Tx, userID string, req Request, repeat bool) (*applier, error) {
+	a := &applier{
+		repeat:    repeat,
+		since:     req.Since,
+		conflicts: map[fieldKey]Conflict{},
+	}
+	err := tx.QueryRow(ctx, `SELECT count(*) FILTER (WHERE removed_at IS NULL), count(*)
+		FROM stations WHERE user_id = $1`, userID).Scan(&a.live, &a.total)
+	if err != nil {
+		return nil, fmt.Errorf("count stations: %w", err)
+	}
+
+	type parsed struct {
+		change
+		ok bool
+	}
+	changes := make([]parsed, len(req.Changes))
+	var ids []string
+	for i, raw := range req.Changes {
+		c, ok := parseChange(raw)
+		changes[i] = parsed{c, ok}
+		if ok {
+			ids = append(ids, c.ID)
+		}
+	}
+	if a.rows, err = loadRows(ctx, tx, userID, ids); err != nil {
+		return nil, err
+	}
+	for i, c := range changes {
+		if c.ok {
+			a.apply(i, c.change)
+		} else {
+			a.refused = append(a.refused, Refusal{i, c.ID, c.Op, ReasonInvalid})
+		}
+	}
+	return a, nil
+}
+
+const columns = `station_id::text, name, url, url_resolved, codec, bitrate, homepage, favicon, tags,
+	language_codes, country_code, subdivision, geo_lat, geo_long, is_custom, position, added_at,
+	version, removed_at IS NOT NULL`
+
+func scanRow(rows pgx.Rows) (id string, r *row, err error) {
+	r = &row{}
+	s := &r.station
+	err = rows.Scan(&id, &s.Name, &s.Stream.URL, &s.Stream.URLResolved, &s.Stream.Codec, &s.Stream.Bitrate,
+		&s.Homepage, &s.Favicon, &s.Tags, &s.LanguageCodes, &s.Region.CountryCode, &s.Region.Subdivision,
+		&s.GeoLat, &s.GeoLong, &s.IsCustom, &r.position, &r.addedAt, &r.version, &r.removed)
+	return id, r, err
+}
+
+func loadRows(ctx context.Context, tx pgx.Tx, userID string, ids []string) (map[string]*row, error) {
+	rows, err := tx.Query(ctx, `SELECT `+columns+` FROM stations
+		WHERE user_id = $1 AND station_id = ANY($2::text[]::uuid[])`, userID, ids)
+	if err != nil {
+		return nil, fmt.Errorf("load stations: %w", err)
+	}
+	defer rows.Close()
+	found := map[string]*row{}
+	for rows.Next() {
+		id, r, err := scanRow(rows)
+		if err != nil {
+			return nil, fmt.Errorf("load stations: %w", err)
+		}
+		found[id] = r
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("load stations: %w", err)
+	}
+	return found, nil
+}
+
+// save writes the changed rows under a new version, which it returns, and
+// remembers the batch. The version stays the same if nothing changed.
+func save(ctx context.Context, tx pgx.Tx, userID, sessionID string, batchNumber, version int64, rows map[string]*row) (int64, error) {
+	batch := &pgx.Batch{}
+	batch.Queue(`UPDATE sessions SET last_batch = $1 WHERE id = $2`, batchNumber, sessionID)
+
+	next := version + 1
+	for _, id := range slices.Sorted(maps.Keys(rows)) {
+		r := rows[id]
+		if !r.changed {
+			continue
+		}
+		version = next
+		s := &r.station
+		batch.Queue(`INSERT INTO stations (user_id, station_id, name, url, url_resolved, codec, bitrate,
+				homepage, favicon, tags, language_codes, country_code, subdivision, geo_lat, geo_long,
+				is_custom, position, added_at, version, removed_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19,
+				CASE WHEN $20::boolean THEN now() END)
+			ON CONFLICT (user_id, station_id) DO UPDATE SET
+				name = excluded.name, url = excluded.url, url_resolved = excluded.url_resolved,
+				codec = excluded.codec, bitrate = excluded.bitrate, homepage = excluded.homepage,
+				favicon = excluded.favicon, tags = excluded.tags, language_codes = excluded.language_codes,
+				country_code = excluded.country_code, subdivision = excluded.subdivision,
+				geo_lat = excluded.geo_lat, geo_long = excluded.geo_long, is_custom = excluded.is_custom,
+				position = excluded.position, added_at = excluded.added_at, version = excluded.version,
+				removed_at = excluded.removed_at`,
+			userID, id, s.Name, s.Stream.URL, s.Stream.URLResolved, s.Stream.Codec, s.Stream.Bitrate,
+			s.Homepage, s.Favicon, orEmpty(s.Tags), orEmpty(s.LanguageCodes), s.Region.CountryCode,
+			s.Region.Subdivision, s.GeoLat, s.GeoLong, s.IsCustom, r.position, r.addedAt, next, r.removed)
+	}
+	if version == next {
+		batch.Queue(`UPDATE users SET library_version = $1 WHERE id = $2`, next, userID)
+	}
+	if err := tx.SendBatch(ctx, batch).Close(); err != nil {
+		return 0, fmt.Errorf("save stations: %w", err)
+	}
+	return version, nil
+}
+
+// readSince fills in the stations changed after a version, and always those in
+// conflict, so that the device can show the account's side until the user has
+// chosen.
+func readSince(ctx context.Context, tx pgx.Tx, userID string, since int64, into *Result) error {
+	removed := map[string]bool{}
+	var inConflict []string
+	for _, c := range into.Conflicts {
+		inConflict = append(inConflict, c.ID)
+		if c.Field == fieldRemoved && c.Account == true {
+			removed[c.ID] = true // even if the account never had it
+		}
+	}
+	rows, err := tx.Query(ctx, `SELECT `+columns+` FROM stations
+		WHERE user_id = $1 AND (version > $2 OR station_id = ANY($3::text[]::uuid[]))
+		ORDER BY position, station_id`, userID, since, inConflict)
+	if err != nil {
+		return fmt.Errorf("read changes: %w", err)
+	}
+	defer rows.Close()
+
+	into.Stations = []Entry{}
+	for rows.Next() {
+		id, r, err := scanRow(rows)
+		if err != nil {
+			return fmt.Errorf("read changes: %w", err)
+		}
+		if r.removed {
+			removed[id] = true
+		} else {
+			into.Stations = append(into.Stations, Entry{id, r.station, r.position, r.addedAt})
+		}
+	}
+	into.Removed = slices.AppendSeq([]string{}, maps.Keys(removed))
+	slices.Sort(into.Removed)
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("read changes: %w", err)
+	}
+	return nil
+}
+
+// orEmpty keeps a missing list from being stored as NULL.
+func orEmpty(list []string) []string {
+	if list == nil {
+		return []string{}
+	}
+	return list
+}

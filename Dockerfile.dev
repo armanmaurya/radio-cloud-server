@@ -1,0 +1,5 @@
+# Local development only: rebuilds and restarts the server when code changes.
+FROM golang:1.27-alpine
+RUN go install github.com/air-verse/air@v1.68.0
+WORKDIR /src
+CMD ["air", "-c", ".air.toml"]

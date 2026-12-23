@@ -1,0 +1,12 @@
+# Live reload for local development. Build output stays outside the source tree.
+root = "."
+tmp_dir = "/tmp/air"
+
+[build]
+cmd = "go build -buildvcs=false -o /tmp/air/server ./cmd/server"
+entrypoint = ["/tmp/air/server"]
+include_ext = ["go", "sql"]
+include_file = [".env", "go.mod"]
+exclude_dir = ["docs", ".git"]
+send_interrupt = true
+kill_delay = "5s"
