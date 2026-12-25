@@ -51,6 +51,7 @@ func New(o Options) http.Handler {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", a.health)
+	mux.HandleFunc("GET /.well-known/assetlinks.json", assetLinks)
 	mux.HandleFunc("POST /v1/auth/code", a.requestCode)
 	mux.HandleFunc("POST /v1/auth/verify", a.verify)
 	mux.HandleFunc("POST /v1/auth/device", a.startDevice)
