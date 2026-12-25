@@ -108,7 +108,7 @@ With local Postgres running, a developer can request a code, read it in the term
 
 - Go module path and final repo name
 - Sending domain
-- Where the server will be hosted. Planned: a serverless host that runs containers, such as Cloud Run. Check how many entries it adds to `X-Forwarded-For` before setting `TRUSTED_PROXY_HOPS`.
+- Hosting (decided): Cloud Run, built from `Dockerfile`, with Postgres on Aiven, set up by hand in the console as `docs/deploy.md` describes. `TRUSTED_PROXY_HOPS` is set to 1 and must be checked after the first deploy.
 - Licence. The app is GPL v3 and on F-Droid, so an open-source server is recommended.
 
 ## Step 2: station sync

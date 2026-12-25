@@ -1,2 +1,8 @@
-# The source is mounted at run time, so the image needs no files from here.
-*
+# For the production Dockerfile. The dev image uses Dockerfile.dev.dockerignore.
+# Keep secrets and local files out of the build.
+.env
+.env.*
+.git
+docs
+*.md
+tmp
