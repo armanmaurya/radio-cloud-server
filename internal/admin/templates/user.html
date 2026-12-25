@@ -1,0 +1,45 @@
+{{define "title"}}{{.Data.User.Email}}{{end}}
+{{define "content"}}
+{{$csrf := .CSRF}}{{$user := .Data.User}}
+<p><a href="/admin/users">All users</a></p>
+<h1>{{$user.Email}}</h1>
+<dl>
+  <dt>ID</dt><dd><code>{{$user.ID}}</code></dd>
+  <dt>Created</dt><dd>{{when $user.CreatedAt}}</dd>
+  <dt>Last active</dt><dd>{{when $user.LastActive}}</dd>
+  <dt>Stations</dt><dd>{{$user.Stations}}{{if $user.Stations}} · <a href="/admin/users/{{$user.ID}}/stations">View stations</a>{{end}}</dd>
+</dl>
+
+<h2>Devices</h2>
+{{with .Data.Devices}}
+<table>
+  <thead><tr><th>Name</th><th>Signed in</th><th>Last used</th><th></th></tr></thead>
+  <tbody>
+  {{range .}}
+  <tr>
+    <td>{{.DeviceName}}</td>
+    <td>{{when .CreatedAt}}</td>
+    <td>{{when .LastUsedAt}}</td>
+    <td>
+      <form method="post" action="/admin/users/{{$user.ID}}/sessions/{{.ID}}/delete">
+        <input type="hidden" name="csrf" value="{{$csrf}}">
+        <button type="submit">Sign out</button>
+      </form>
+    </td>
+  </tr>
+  {{end}}
+  </tbody>
+</table>
+{{else}}
+<p>No signed-in devices.</p>
+{{end}}
+
+<h2>Delete account</h2>
+<p>This deletes the account, its stations and its devices' sessions at once. It cannot be undone.</p>
+<form method="post" action="/admin/users/{{$user.ID}}/delete" class="stack danger">
+  <input type="hidden" name="csrf" value="{{$csrf}}">
+  <label for="confirm">Type <strong>{{$user.Email}}</strong> to confirm</label>
+  <input id="confirm" name="confirm" autocomplete="off" required>
+  <button type="submit">Delete account</button>
+</form>
+{{end}}

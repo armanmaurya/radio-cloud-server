@@ -1,0 +1,12 @@
+{{define "title"}}Enter code{{end}}
+{{define "content"}}
+<h1>Enter code</h1>
+<p>If {{.Data}} is an admin address, a 6-digit code is on its way. It lasts 10 minutes.</p>
+<form method="post" action="/admin/login/verify" class="stack">
+  <input type="hidden" name="email" value="{{.Data}}">
+  <label for="code">Code</label>
+  <input id="code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required autofocus>
+  <button type="submit">Sign in</button>
+</form>
+<p><a href="/admin/login">Use another address</a></p>
+{{end}}

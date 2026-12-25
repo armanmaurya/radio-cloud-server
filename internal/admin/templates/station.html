@@ -1,0 +1,27 @@
+{{define "title"}}{{.Data.Station.Name}}{{end}}
+{{define "content"}}
+{{$s := .Data.Station}}
+<p><a href="/admin/stations">All stations</a></p>
+<h1>{{$s.Name}}{{if $s.IsCustom}} <span class="tag">custom</span>{{end}}</h1>
+<dl>
+  <dt>ID</dt><dd><code>{{$s.ID}}</code></dd>
+  <dt>Stream</dt><dd class="url">{{$s.URL}}</dd>
+  <dt>Country</dt><dd>{{$s.CountryCode}}</dd>
+  <dt>Users</dt><dd>{{$s.Users}}</dd>
+</dl>
+<h2>Users who have it</h2>
+<p class="muted">Each user's own copy. This view is recorded in the audit log.</p>
+<table>
+  <thead><tr><th>User</th><th>Their name for it</th><th>Their stream</th><th>Added</th></tr></thead>
+  <tbody>
+  {{range .Data.Holders}}
+  <tr>
+    <td><a href="/admin/users/{{.UserID}}">{{.Email}}</a></td>
+    <td>{{.Name}}</td>
+    <td class="url">{{.URL}}</td>
+    <td>{{when .AddedAt}}</td>
+  </tr>
+  {{end}}
+  </tbody>
+</table>
+{{end}}

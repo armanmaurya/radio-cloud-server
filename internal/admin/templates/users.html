@@ -1,0 +1,32 @@
+{{define "title"}}Users{{end}}
+{{define "content"}}
+<h1>Users</h1>
+<form method="get" action="/admin/users" class="row">
+  <label for="q" class="visually-hidden">Search by email</label>
+  <input id="q" name="q" type="search" value="{{.Data.Search}}" placeholder="Part of an email">
+  <button type="submit">Search</button>
+  {{if .Data.Search}}<a href="/admin/users">Clear</a>{{end}}
+</form>
+{{with .Data.Users}}
+<table>
+  <thead><tr><th>Email</th><th>Created</th><th>Last active</th><th class="num">Stations</th><th class="num">Devices</th></tr></thead>
+  <tbody>
+  {{range .}}
+  <tr>
+    <td><a href="/admin/users/{{.ID}}">{{.Email}}</a></td>
+    <td>{{when .CreatedAt}}</td>
+    <td>{{when .LastActive}}</td>
+    <td class="num">{{.Stations}}</td>
+    <td class="num">{{.Devices}}</td>
+  </tr>
+  {{end}}
+  </tbody>
+</table>
+{{else}}
+<p>No users{{if .Data.Search}} match that search{{end}}.</p>
+{{end}}
+<nav class="pages">
+  {{if gt .Data.Page 0}}<a href="/admin/users?q={{.Data.Search}}&amp;page={{add .Data.Page -1}}">Newer</a>{{end}}
+  {{if .Data.More}}<a href="/admin/users?q={{.Data.Search}}&amp;page={{add .Data.Page 1}}">Older</a>{{end}}
+</nav>
+{{end}}

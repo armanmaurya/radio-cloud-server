@@ -36,7 +36,7 @@ func setup(t *testing.T) *client {
 	mail, logs := outbox{}, &bytes.Buffer{}
 	pool := dbtest.Migrated(t)
 	service := auth.NewService(pool, mail, strings.Repeat("k", 32), 90)
-	return &client{t, New(service, library.NewService(pool), slog.New(slog.NewTextHandler(logs, nil)), 0), mail, logs}
+	return &client{t, New(Options{Auth: service, Library: library.NewService(pool), Log: slog.New(slog.NewTextHandler(logs, nil)), PublicURL: "https://radio.test"}), mail, logs}
 }
 
 type response struct {
@@ -54,6 +54,15 @@ type response struct {
 	}
 	Version  int64
 	Stations []library.Entry
+
+	DeviceCode              string `json:"device_code"`
+	UserCode                string `json:"user_code"`
+	VerificationURI         string `json:"verification_uri"`
+	VerificationURIComplete string `json:"verification_uri_complete"`
+	ExpiresIn               int    `json:"expires_in"`
+	Interval                int
+	DeviceName              string    `json:"device_name"`
+	ExpiresAt               time.Time `json:"expires_at"`
 }
 
 // do sends a request and checks the status and error code.
@@ -146,12 +155,20 @@ func TestErrors(t *testing.T) {
 }
 
 func TestHealthNeedsNoDatabase(t *testing.T) {
-	c := &client{t: t, handler: New(nil, nil, slog.New(slog.DiscardHandler), 0)}
+	c := &client{t: t, handler: New(Options{Log: slog.New(slog.DiscardHandler)})}
 	c.do("GET", "/health", "", "", 200, "")
 }
 
+func TestAdminMount(t *testing.T) {
+	admin := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusTeapot) })
+	c := &client{t: t, handler: New(Options{Log: slog.New(slog.DiscardHandler), Admin: admin})}
+	c.do("GET", "/admin/users", "", "", http.StatusTeapot, "")
+	c = &client{t: t, handler: New(Options{Log: slog.New(slog.DiscardHandler)})}
+	c.do("GET", "/admin/users", "", "", 404, "not_found")
+}
+
 func TestPanicBecomes500(t *testing.T) {
-	c := &client{t: t, handler: New(nil, nil, slog.New(slog.DiscardHandler), 0)} // no service to call
+	c := &client{t: t, handler: New(Options{Log: slog.New(slog.DiscardHandler)})} // no service to call
 	c.do("GET", "/v1/me", "x", "", 500, "internal")
 }
 
@@ -203,3 +220,5 @@ func TestSync(t *testing.T) {
 	c.do("POST", "/v1/me/sync", alice, `{"since":0,"pad":"`+strings.Repeat("a", maxBody)+`"}`, 200, "") // over the usual limit
 	c.do("POST", "/v1/me/sync", alice, `{"since":0,"pad":"`+strings.Repeat("a", maxSyncBody)+`"}`, 413, "too_large")
 }
+
+func discard() *slog.Logger { return slog.New(slog.DiscardHandler) }

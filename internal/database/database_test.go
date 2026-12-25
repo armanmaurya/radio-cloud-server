@@ -73,7 +73,7 @@ func TestMigrateUpAndDown(t *testing.T) {
 			t.Errorf("run %d applied %d migrations", i+1, n)
 		}
 	}
-	if got, want := tables(t, pool), "otps sessions stations users"; got != want {
+	if got, want := tables(t, pool), "admin_audit admin_sessions device_code_misses device_logins otps sessions stations users"; got != want {
 		t.Errorf("tables = %q, want %q", got, want)
 	}
 

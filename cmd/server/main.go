@@ -8,11 +8,13 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"syscall"
@@ -20,9 +22,11 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/armanmaurya/InternetRadio-cloud/internal/admin"
 	"github.com/armanmaurya/InternetRadio-cloud/internal/auth"
 	"github.com/armanmaurya/InternetRadio-cloud/internal/config"
 	"github.com/armanmaurya/InternetRadio-cloud/internal/database"
+	"github.com/armanmaurya/InternetRadio-cloud/internal/devicepage"
 	"github.com/armanmaurya/InternetRadio-cloud/internal/httpapi"
 	"github.com/armanmaurya/InternetRadio-cloud/internal/library"
 	"github.com/armanmaurya/InternetRadio-cloud/internal/mail"
@@ -58,11 +62,46 @@ func run(args []string) error {
 	}
 
 	var mailer mail.Mailer = mail.NewTerminal(os.Stdout)
-	if !cfg.PrintEmails {
+	switch {
+	case cfg.PrintEmails:
+	case cfg.EmailProvider == config.Brevo:
+		if mailer, err = mail.NewBrevo(cfg.BrevoAPIKey, cfg.EmailFrom); err != nil {
+			return fmt.Errorf("EMAIL_FROM: %w", err)
+		}
+	default:
 		mailer = mail.NewResend(cfg.ResendAPIKey, cfg.EmailFrom)
 	}
+	slog.Info("email", "provider", cmp.Or(map[bool]string{true: "terminal"}[cfg.PrintEmails], cfg.EmailProvider),
+		"daily_limit", cfg.EmailDailyLimit)
 	service := auth.NewService(pool, mailer, cfg.OTPSecret, cfg.EmailDailyLimit)
-	handler := httpapi.New(service, library.NewService(pool), slog.Default(), cfg.TrustedProxyHops)
+	if cfg.DevSigninCode != "" {
+		service.AllowDevCode(cfg.DevSigninCode)
+		slog.Warn("development sign-in code is accepted for every account", "addr", cfg.HTTPAddr)
+	}
+
+	clientIP := func(r *http.Request) netip.Addr { return httpapi.ClientIP(r, cfg.TrustedProxyHops) }
+	var adminPages http.Handler
+	if h := admin.New(admin.Options{
+		DB:       pool,
+		Auth:     service,
+		Admins:   cfg.AdminEmails,
+		Secure:   cfg.Env != config.Development,
+		ClientIP: clientIP,
+		Log:      slog.Default(),
+	}); h != nil {
+		adminPages = h
+		slog.Info("admin pages enabled", "admins", len(cfg.AdminEmails))
+	}
+	handler := httpapi.New(httpapi.Options{
+		Auth:       service,
+		Library:    library.NewService(pool),
+		Log:        slog.Default(),
+		ProxyHops:  cfg.TrustedProxyHops,
+		PublicURL:  cfg.PublicBaseURL,
+		Admin:      adminPages,
+		DevicePage: devicepage.New(service, clientIP, slog.Default()),
+	})
+	slog.Info("TV sign-in page", "url", cfg.PublicBaseURL+"/device")
 	return serve(ctx, cfg.HTTPAddr, handler)
 }
 

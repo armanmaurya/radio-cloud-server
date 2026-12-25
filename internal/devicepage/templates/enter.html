@@ -1,0 +1,11 @@
+{{define "title"}}Sign in a TV{{end}}
+{{define "content"}}
+<h1>Sign in a TV</h1>
+<p>Enter the code shown on your TV.</p>
+<form method="get" action="/device" class="stack">
+  <label for="code">Code</label>
+  <input id="code" name="code" class="code" autocomplete="off" autocapitalize="characters" spellcheck="false"
+         placeholder="XXXX-XXXX" maxlength="12" required autofocus>
+  <button type="submit">Continue</button>
+</form>
+{{end}}

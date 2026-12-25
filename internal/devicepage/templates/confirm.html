@@ -1,0 +1,19 @@
+{{define "title"}}Sign in a TV{{end}}
+{{define "content"}}
+<h1>Sign in “{{.Device.DeviceName}}”?</h1>
+<p>Check that your TV shows this code:</p>
+<p class="shown-code">{{showCode .Device.UserCode}}</p>
+<p class="warning"><strong>Only continue if you started this on your own TV, just now.</strong>
+If someone sent you this link or code, deny it: it would sign their TV in to your account.</p>
+<form method="post" action="/device" class="stack">
+  <input type="hidden" name="code" value="{{.Device.UserCode}}">
+  <label for="email">Your email</label>
+  <input id="email" name="email" type="email" autocomplete="email" value="{{.Email}}" required autofocus>
+  <button type="submit" class="primary">Email me a code</button>
+</form>
+<form method="post" action="/device/deny" class="deny">
+  <input type="hidden" name="code" value="{{.Device.UserCode}}">
+  <button type="submit">Deny</button>
+</form>
+<p class="muted">This request ends in {{minutesLeft .Device.ExpiresAt}} min.</p>
+{{end}}

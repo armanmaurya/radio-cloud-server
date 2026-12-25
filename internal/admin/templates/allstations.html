@@ -1,0 +1,32 @@
+{{define "title"}}Stations{{end}}
+{{define "content"}}
+<h1>Stations</h1>
+<p class="muted">{{.Data.Distinct}} different stations, {{.Data.Total}} in all libraries together. Read-only. Opening a station shows who has it, and is recorded in the audit log.</p>
+<form method="get" action="/admin/stations" class="row">
+  <label for="q" class="visually-hidden">Search by name or stream URL</label>
+  <input id="q" name="q" type="search" value="{{.Data.Search}}" placeholder="Name or stream URL">
+  <button type="submit">Search</button>
+  {{if .Data.Search}}<a href="/admin/stations">Clear</a>{{end}}
+</form>
+{{with .Data.Stations}}
+<table>
+  <thead><tr><th>Name</th><th>Stream</th><th>Country</th><th class="num">Users</th></tr></thead>
+  <tbody>
+  {{range .}}
+  <tr>
+    <td><a href="/admin/stations/{{.ID}}">{{.Name}}</a>{{if .IsCustom}} <span class="tag">custom</span>{{end}}</td>
+    <td class="url">{{.URL}}</td>
+    <td>{{.CountryCode}}</td>
+    <td class="num">{{.Users}}</td>
+  </tr>
+  {{end}}
+  </tbody>
+</table>
+{{else}}
+<p>No stations{{if .Data.Search}} match that search{{end}}.</p>
+{{end}}
+<nav class="pages">
+  {{if gt .Data.Page 0}}<a href="/admin/stations?q={{.Data.Search}}&amp;page={{add .Data.Page -1}}">More common</a>{{end}}
+  {{if .Data.More}}<a href="/admin/stations?q={{.Data.Search}}&amp;page={{add .Data.Page 1}}">Less common</a>{{end}}
+</nav>
+{{end}}

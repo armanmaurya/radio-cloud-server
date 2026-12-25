@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	appmail "github.com/armanmaurya/InternetRadio-cloud/internal/mail"
@@ -45,6 +46,7 @@ type Service struct {
 	mailer     appmail.Mailer
 	secret     []byte
 	dailyLimit int
+	devCode    string // also accepted, in development only
 }
 
 // NewService returns a Service that hashes codes with secret and sends at most
@@ -53,10 +55,23 @@ func NewService(db *pgxpool.Pool, mailer appmail.Mailer, secret string, dailyLim
 	return &Service{db: db, mailer: mailer, secret: []byte(secret), dailyLimit: dailyLimit}
 }
 
+// AllowDevCode makes code accepted for every email as well as the real code.
+// A code must still have been requested. Config only allows this in development
+// on loopback.
+func (s *Service) AllowDevCode(code string) {
+	s.devCode = code
+}
+
 // DeleteAccount deletes a user and their sessions. Their recent codes lose the
 // email address but still count towards the IP and daily limits, so repeatedly
 // creating and deleting an account cannot get around those.
 func (s *Service) DeleteAccount(ctx context.Context, userID string) error {
+	return s.DeleteAccountWith(ctx, userID, nil)
+}
+
+// DeleteAccountWith is DeleteAccount that also runs also, if not nil, in the
+// same transaction, so that both happen or neither does.
+func (s *Service) DeleteAccountWith(ctx context.Context, userID string, also func(context.Context, pgx.Tx) error) error {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("delete account: %w", err)
@@ -70,22 +85,39 @@ func (s *Service) DeleteAccount(ctx context.Context, userID string) error {
 	if _, err := tx.Exec(ctx, `DELETE FROM users WHERE id = $1`, userID); err != nil {
 		return fmt.Errorf("delete account: %w", err)
 	}
+	if also != nil {
+		if err := also(ctx, tx); err != nil {
+			return err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("delete account: %w", err)
 	}
 	return nil
 }
 
-// cleanup deletes codes too old to count towards any limit, and expired
-// sessions. It only saves space: neither would be accepted anyway.
+// cleanup deletes codes and TV sign-ins too old to count towards any limit,
+// and expired sessions. It only saves space: none would be accepted anyway.
 func (s *Service) cleanup(ctx context.Context) error {
-	if _, err := s.db.Exec(ctx, `DELETE FROM otps WHERE created_at < now() - interval '1 day'`); err != nil {
-		return fmt.Errorf("delete old codes: %w", err)
+	for _, q := range []string{
+		`DELETE FROM otps WHERE created_at < now() - interval '1 day'`,
+		`DELETE FROM device_logins WHERE created_at < now() - interval '1 day'`,
+		`DELETE FROM device_code_misses WHERE created_at < now() - interval '1 hour'`,
+	} {
+		if _, err := s.db.Exec(ctx, q); err != nil {
+			return fmt.Errorf("delete old codes: %w", err)
+		}
 	}
 	if _, err := s.db.Exec(ctx, `DELETE FROM sessions WHERE expires_at <= now()`); err != nil {
 		return fmt.Errorf("delete expired sessions: %w", err)
 	}
 	return nil
+}
+
+// NormalizeEmail returns an address in the form it is stored in, or
+// ErrInvalidEmail.
+func NormalizeEmail(email string) (string, error) {
+	return normalizeEmail(email)
 }
 
 // normalizeEmail trims and lowercases an address, and rejects anything that is

@@ -1,0 +1,26 @@
+{{define "title"}}Stations of {{.Data.User.Email}}{{end}}
+{{define "content"}}
+{{$user := .Data.User}}
+<p><a href="/admin/users/{{$user.ID}}">{{$user.Email}}</a></p>
+<h1>Stations</h1>
+<p class="muted">Read-only, in the user's order. This view is recorded in the audit log.</p>
+{{with .Data.Stations}}
+<table>
+  <thead><tr><th class="num">#</th><th>Name</th><th>Stream</th><th>Country</th><th>Tags</th><th>Added</th></tr></thead>
+  <tbody>
+  {{range $i, $s := .}}
+  <tr>
+    <td class="num">{{add $i 1}}</td>
+    <td>{{$s.Name}}{{if $s.IsCustom}} <span class="tag">custom</span>{{end}}</td>
+    <td class="url">{{$s.URL}}</td>
+    <td>{{$s.CountryCode}}</td>
+    <td>{{range $j, $t := $s.Tags}}{{if $j}}, {{end}}{{$t}}{{end}}</td>
+    <td>{{when $s.AddedAt}}</td>
+  </tr>
+  {{end}}
+  </tbody>
+</table>
+{{else}}
+<p>No stations.</p>
+{{end}}
+{{end}}

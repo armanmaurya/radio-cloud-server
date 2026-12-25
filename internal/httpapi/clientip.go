@@ -6,6 +6,11 @@ import (
 	"strings"
 )
 
+// ClientIP is clientIP for other packages, such as the admin pages.
+func ClientIP(r *http.Request, proxyHops int) netip.Addr {
+	return clientIP(r, proxyHops)
+}
+
 // clientIP returns the address a request came from.
 //
 // Each proxy adds the address it was contacted from to the end of

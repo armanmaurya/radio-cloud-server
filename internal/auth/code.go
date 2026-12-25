@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -145,32 +146,17 @@ func (s *Service) Verify(ctx context.Context, email, code, deviceName string) (t
 	}
 	defer tx.Rollback(ctx)
 
-	// The row lock makes parallel attempts at the same code take turns.
-	var id string
-	var want []byte
-	err = tx.QueryRow(ctx, `SELECT id::text, code_hash FROM otps
-		WHERE email = $1 AND consumed_at IS NULL AND expires_at > now() AND attempts < $2
-		ORDER BY created_at DESC LIMIT 1 FOR UPDATE`, email, maxAttempts).Scan(&id, &want)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", User{}, ErrInvalidCode
-	}
+	used, err := s.useCode(ctx, tx, email, code)
 	if err != nil {
-		return "", User{}, fmt.Errorf("find code: %w", err)
+		return "", User{}, err
 	}
-
-	if !hmac.Equal(want, s.hashCode(email, code)) {
-		if _, err := tx.Exec(ctx, `UPDATE otps SET attempts = attempts + 1 WHERE id = $1`, id); err != nil {
-			return "", User{}, fmt.Errorf("count attempt: %w", err)
-		}
-		if err := tx.Commit(ctx); err != nil {
+	if !used {
+		if err := tx.Commit(ctx); err != nil { // keep the counted attempt
 			return "", User{}, fmt.Errorf("count attempt: %w", err)
 		}
 		return "", User{}, ErrInvalidCode
 	}
 
-	if _, err := tx.Exec(ctx, `UPDATE otps SET consumed_at = now() WHERE id = $1`, id); err != nil {
-		return "", User{}, fmt.Errorf("use code: %w", err)
-	}
 	// The no-op update makes RETURNING work for an existing user too.
 	err = tx.QueryRow(ctx, `INSERT INTO users (email) VALUES ($1)
 		ON CONFLICT (email) DO UPDATE SET email = excluded.email
@@ -186,6 +172,60 @@ func (s *Service) Verify(ctx context.Context, email, code, deviceName string) (t
 		return "", User{}, fmt.Errorf("verify code: %w", err)
 	}
 	return token, user, nil
+}
+
+// CheckCode uses up a code without signing in to the app, for the admin pages.
+// It returns the address in standard form, or ErrInvalidCode.
+func (s *Service) CheckCode(ctx context.Context, email, code string) (string, error) {
+	email, err := normalizeEmail(email)
+	if err != nil {
+		return "", ErrInvalidCode
+	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return "", fmt.Errorf("check code: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	used, err := s.useCode(ctx, tx, email, code)
+	if err != nil {
+		return "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", fmt.Errorf("check code: %w", err)
+	}
+	if !used {
+		return "", ErrInvalidCode
+	}
+	return email, nil
+}
+
+// useCode consumes the email's current code if code matches it, and otherwise
+// counts a wrong attempt. Either way the caller must commit tx.
+func (s *Service) useCode(ctx context.Context, tx pgx.Tx, email, code string) (bool, error) {
+	// The row lock makes parallel attempts at the same code take turns.
+	var id string
+	var want []byte
+	err := tx.QueryRow(ctx, `SELECT id::text, code_hash FROM otps
+		WHERE email = $1 AND consumed_at IS NULL AND expires_at > now() AND attempts < $2
+		ORDER BY created_at DESC LIMIT 1 FOR UPDATE`, email, maxAttempts).Scan(&id, &want)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("find code: %w", err)
+	}
+
+	devMatch := s.devCode != "" && subtle.ConstantTimeCompare([]byte(code), []byte(s.devCode)) == 1
+	if !devMatch && !hmac.Equal(want, s.hashCode(email, code)) {
+		if _, err := tx.Exec(ctx, `UPDATE otps SET attempts = attempts + 1 WHERE id = $1`, id); err != nil {
+			return false, fmt.Errorf("count attempt: %w", err)
+		}
+		return false, nil
+	}
+	if _, err := tx.Exec(ctx, `UPDATE otps SET consumed_at = now() WHERE id = $1`, id); err != nil {
+		return false, fmt.Errorf("use code: %w", err)
+	}
+	return true, nil
 }
 
 // hashCode is keyed because a plain hash of 6 digits is trivial to reverse.

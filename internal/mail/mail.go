@@ -30,6 +30,16 @@ func (m *Terminal) SendCode(_ context.Context, to, code string, _ time.Duration)
 	return err
 }
 
+// codeEmail is the subject and text of a sign-in code email, the same for
+// every provider. The subject leaves the code out.
+func codeEmail(code string, validFor time.Duration) (subject, text string) {
+	return "Your Radio Cloud sign-in code", fmt.Sprintf("Your Radio Cloud sign-in code is:\n\n"+
+		"%s\n\n"+
+		"It expires in %d minutes. Only the newest code works. "+
+		"If you did not request this, ignore this email.\n",
+		code, int(validFor.Minutes()))
+}
+
 // Resend sends email through Resend's HTTP API.
 // See https://resend.com/docs/api-reference/emails/send-email
 type Resend struct {
@@ -49,14 +59,12 @@ func NewResend(apiKey, from string) *Resend {
 }
 
 func (m *Resend) SendCode(ctx context.Context, to, code string, validFor time.Duration) error {
+	subject, text := codeEmail(code, validFor)
 	body, err := json.Marshal(map[string]any{
 		"from":    m.from,
 		"to":      []string{to},
-		"subject": "Your InternetRadio sign-in code",
-		"text": fmt.Sprintf("Your InternetRadio sign-in code is %s\n\n"+
-			"It works once and expires in %d minutes.\n"+
-			"If you did not ask for it, you can ignore this email.\n",
-			code, int(validFor.Minutes())),
+		"subject": subject,
+		"text":    text,
 	})
 	if err != nil {
 		return fmt.Errorf("encode email: %w", err)

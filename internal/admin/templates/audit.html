@@ -1,0 +1,27 @@
+{{define "title"}}Audit log{{end}}
+{{define "content"}}
+<h1>Audit log</h1>
+{{with .Data.Entries}}
+<table>
+  <thead><tr><th>When</th><th>Admin</th><th>Action</th><th>User</th><th>Detail</th><th>IP</th></tr></thead>
+  <tbody>
+  {{range .}}
+  <tr>
+    <td>{{when .At}}</td>
+    <td>{{.AdminEmail}}</td>
+    <td>{{.Action}}</td>
+    <td>{{.TargetEmail}}</td>
+    <td>{{.Detail}}</td>
+    <td>{{with .IP}}{{.}}{{end}}</td>
+  </tr>
+  {{end}}
+  </tbody>
+</table>
+{{else}}
+<p>Nothing yet.</p>
+{{end}}
+<nav class="pages">
+  {{if gt .Data.Page 0}}<a href="/admin/audit?page={{add .Data.Page -1}}">Newer</a>{{end}}
+  {{if .Data.More}}<a href="/admin/audit?page={{add .Data.Page 1}}">Older</a>{{end}}
+</nav>
+{{end}}

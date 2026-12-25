@@ -1,0 +1,18 @@
+{{define "title"}}Enter your code{{end}}
+{{define "content"}}
+<h1>Enter your code</h1>
+<p>We sent a 6-digit code to {{.Email}}. Entering it signs “{{.Device.DeviceName}}”
+(code {{showCode .Device.UserCode}}) in to this account.</p>
+<form method="post" action="/device/approve" class="stack">
+  <input type="hidden" name="code" value="{{.Device.UserCode}}">
+  <input type="hidden" name="email" value="{{.Email}}">
+  <label for="otp">Code from the email</label>
+  <input id="otp" name="otp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required autofocus>
+  <button type="submit" class="primary">Sign in the TV</button>
+</form>
+<form method="post" action="/device/deny" class="deny">
+  <input type="hidden" name="code" value="{{.Device.UserCode}}">
+  <button type="submit">Deny</button>
+</form>
+<p class="muted"><a href="/device?code={{.Device.UserCode}}">Use another email</a></p>
+{{end}}

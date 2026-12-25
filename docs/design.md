@@ -1,7 +1,7 @@
 # InternetRadio Cloud: design
 
 Date: 2026-12-23
-Status: steps 1 and 2 are built. Steps 3 to 5 have not been started.
+Status: steps 1 and 2, the admin pages and the server side of step 4 (TV sign-in) are built. Step 3 is in progress in the app. Step 5 has not been started.
 
 "Decided" means the project owner chose it. "Proposed" means Claude suggested it and it can still be changed.
 
@@ -15,7 +15,7 @@ Assumed reason: people use the app on both phone and TV, or switch phones, and t
 - The server is written in plain Go, in this separate repo.
 - Stations only for now.
 - Sign-in is by emailed one-time code only. No passwords, no social sign-in.
-- Postgres for the database, Resend for email.
+- Postgres for the database. Email through Resend or Brevo, chosen by `EMAIL_PROVIDER` (default Resend). Codes come from `noreply@radiocloudnetwork.com`.
 - Sync works station by station, not by uploading the whole library.
 - Publishing stations to Radio Browser will be removed from the app, so a station's ID will no longer change.
 - For a signed-in user the server is the source of truth, and the app adapts to the server's design.
@@ -35,8 +35,9 @@ Assumed reason: people use the app on both phone and TV, or switch phones, and t
 1. **Foundation: project setup, database, email, accounts, sign-in (this document).**
 2. Station sync API.
 3. App: sign-in and sync, optional and off by default. The app must keep working fully offline and signed out.
-4. TV sign-in: the TV shows a short code that a signed-in phone approves, with email entry as fallback.
+4. TV sign-in: the TV shows a QR code and a short code that a signed-in phone approves, with email entry as fallback.
 5. Before public release: hosting, privacy policy, Play data safety form, and a public web page for account deletion (Google Play requires one as well as in-app deletion).
+6. Admin pages and a fixed sign-in code for development. Built after step 2, ahead of the others.
 
 The order of steps 2 to 5 is proposed. Listening history, starred tracks, schedules and settings are out of scope.
 
@@ -81,15 +82,17 @@ Wrong, expired and used codes all return the same 401 `invalid_code`. Hitting a 
 - Checking a code, counting the attempt and consuming the code must be atomic, so parallel requests cannot bypass the limit or reuse a code.
 - Session tokens are 32 random bytes. Only their SHA-256 hash is stored. They are not JWTs, so signing out works at once.
 - Sessions expire after 180 days without use. Using one moves its expiry forward, written at most once a day per session.
-- Code requests are limited to one per minute and 5 per hour per email, and 20 per hour per IP. A server-wide cap per UTC day (`EMAIL_DAILY_LIMIT`, default 90) protects the Resend quota. IPv6 addresses are limited and stored by their /64 network, as one user usually controls a whole /64.
+- Code requests are limited to one per minute and 5 per hour per email, and 20 per hour per IP. A server-wide cap per UTC day (`EMAIL_DAILY_LIMIT`, default 90 for Resend and 290 for Brevo, just under their free plans) protects the provider's quota. Brevo does not say when its day starts, so near the cap a little more may be sent in one of Brevo's days. IPv6 addresses are limited and stored by their /64 network, as one user usually controls a whole /64.
 - Trust `X-Forwarded-For` only as far as `TRUSTED_PROXY_HOPS` says (default 0, ignore it). With n proxies, the client is the n-th entry from the end.
 - Never log codes, tokens or full email addresses, except for the development mailer below.
+- **Fixed development code:** if `DEV_SIGNIN_CODE` is set (6 digits), it is accepted as well as the real code. A code must still have been requested, and expiry and the attempt limit still apply. The server refuses to start with it unless `APP_ENV=development` and `HTTP_ADDR` listens only on loopback (`127.0.0.1`, `[::1]` or `localhost`), so a hosted server cannot accept it. The Android emulator reaches the host's loopback at `10.0.2.2`.
 
 ### Email
 
-A small `Mailer` interface with two versions: one calls Resend's HTTP API, the other prints the code to the terminal.
-The terminal version is always used when `APP_ENV=development`, even if a Resend key is set, and never otherwise. In any other environment, missing or placeholder secrets stop the server at startup.
-Resend needs a verified domain to email arbitrary users. Check the current Resend docs when building this.
+A small `Mailer` interface with three versions: Resend's HTTP API, Brevo's transactional email API, and one that prints the code to the terminal. `EMAIL_PROVIDER` (`resend` or `brevo`) picks the provider, with `RESEND_API_KEY` or `BREVO_API_KEY`, so switching is config only.
+The terminal version is always used when `APP_ENV=development`, even if a key is set, and never otherwise. In any other environment, a missing or placeholder key for the chosen provider, or sender, stops the server at startup.
+Both providers need the sender's domain verified to email arbitrary users. Errors are logged with the provider's error code only, as their messages can contain the recipient. A Brevo key with "Authorized IPs" on refuses unlisted servers with a 401, and the log says so.
+The email is plain: "Your Radio Cloud sign-in code is:", the code on its own line, then "It expires in 10 minutes. Only the newest code works. If you did not request this, ignore this email." The subject leaves the code out. Brevo also gets the same as simple HTML, with the code large.
 
 ### Code
 
@@ -173,16 +176,15 @@ Every change says what it was based on. If the account no longer matches that, t
 
 In a conflict on `removed`, `account` and `device` are true for the side that removed the station.
 
-The server does not store conflicts. The device shows the account's side and keeps its own until the user decides, without blocking anything else:
+The server does not store conflicts, and the user is never asked about them. The device settles each one itself: the last device to sync wins, per field, per position, and for edit against remove. The device stores the account's side in its copy and, if it had changed that thing too, sends its own again in the next batch:
 
-| The user picks | The device does |
+| Conflict | The device sends |
 |---|---|
-| The account's side | Drops its change |
-| Its own detail or position | Sends the `edit` or `move` again, with `from` set to the account's value |
-| To remove it | Sends the `remove` again, with the account's current copy |
-| To keep it | Sends an `add` with its own copy |
+| A detail or the position | The `edit` or `move` again, with `from` set to the account's value |
+| `removed`, removed on the device | The `remove` again, with the account's current copy and position exactly as returned |
+| `removed`, removed on the account | An `add` with its own copy. Not the `edit` or `move`: on a removed station those always conflict again |
 
-If the account changes again before the user answers, that becomes a new question rather than being overwritten.
+The resend is based on the `version` from the conflict response, so it applies unless another device changed the same thing in between, which is a new conflict.
 
 - **Same time:** a sync locks the user's row, so syncs for one user take turns.
 - **Versions:** a sync that changes something raises `users.library_version` by one and stamps it on every row it changed. One that changes nothing does not.
@@ -195,12 +197,11 @@ If the account changes again before the user answers, that becomes a new questio
 ### First sync on a device
 
 1. The device syncs with `since: 0` and no changes, and gets the account's library.
-2. It sends an `add` for each station it has, positioned after the account's last one if the account does not have it.
-3. The server reports every difference, and stations that the account removed, as conflicts.
+2. If the account already has stations, the app asks once: add this device's stations, or replace them with the account's.
+3. **Add:** for stations both have, the account's details and position win, and the device sends nothing for them. The device sends an `add` for each station only it has, positioned after the account's last one. It leaves out stations in the response's `removed`: the account removed them, and the removal markers exist to stop an old device bringing stations back.
+4. **Replace:** the device takes the account's library and sends nothing.
 
-If both sides have an order of their own, the app asks once which to keep, and uses the account's positions in its `add`s if the user picks the account's. The app should also group other conflicts, with a way to answer all of them at once.
-
-Nothing is deleted on either side.
+Nothing is deleted on the account.
 
 ### Tables
 
@@ -231,8 +232,9 @@ Tests against a real Postgres cover every cell of the tables above, repeated bat
 ### For step 3 to handle
 
 - Store unsent changes, the batch number, the last version and positions, and stop changing station IDs.
-- **Signing out and back in:** signing out keeps the library on the device, along with the account's ID, last version and unsent changes. The app keeps recording changes while signed out. Signing in to the same account carries on from that version, so removals made elsewhere arrive as normal and are not undone. Only the batch number starts again, as it belongs to the session. Unsent changes, including an unanswered batch, go into new batches.
-- **Signing in to a different account:** the app asks whether to add the device's stations to that account or replace them with the account's. It never mixes two people's libraries silently.
+- **Signing out and back in (decided):** the app syncs only while signed in, and nothing done while signed out is ever sent. Signing out or deleting the account keeps the device's stations but forgets the account's copy, the sync state and any unsent changes, including an unanswered batch. Signing in again, even to the same account, is a first sync (see "First sync on a device"), so stations the account removed meanwhile are not added back. Changed after a test where stations deleted while signed out were sent as removals on the next sign-in.
+- **Expired session:** a session the server no longer accepts (expired, or signed out from another device or the admin pages) is not a sign-out. The app keeps its copy and unsent changes, and after signing in again resends an unanswered batch unchanged except for the new session's batch number.
+- **Signing in to a different account:** the app asks the same question as on a first sync, add or replace. It never mixes two people's libraries silently.
 
 ## Findings from the app, for step 2
 
@@ -245,3 +247,118 @@ Paths are under `app/src/main/java/com/armanmaurya/internetradio/` in `../Intern
 - **Changing IDs:** publishing a custom station currently replaces its ID (`uploadExistingCustomStation` in `data/repository/LibraryRepositoryImpl.kt`). The planned removal of publishing solves this.
 - **Order:** `orderIndex` is a plain integer, so reordering can touch many stations.
 - **Edits:** `updateStation` in `LibraryRepositoryImpl.kt` is the only way details change, and only when the user edits. Nothing refreshes them in the background.
+
+## Step 4: TV sign-in
+
+Typing an email and a code with a TV remote is slow. Instead, the TV shows a QR code and a short code, and the user approves the TV from their phone. This follows the OAuth device authorization grant (RFC 8628), cut down to what the app needs. The API below is agreed with the app session. Email sign-in on the TV stays as the fallback. The server side and the TV screen are built. Approving in the phone app is not; the app signs a device out only on the device itself.
+
+### Flow
+
+1. The TV starts a sign-in, sending its device name. The server returns a secret device code, a short user code such as `WDJB-MJHT`, the approval page's address with and without the code, how long they last (10 minutes) and how often to poll (5 seconds).
+2. The TV shows the address with the code as a QR code, and the short code and the plain address under it. It never shows the device code.
+3. The TV polls with the device code, at the given interval.
+4. The user approves the TV in one of two ways:
+   - **Any phone, no app needed (built first):** the QR code opens a page on the server. It names the TV, and the user signs in there with the usual emailed code. Entering the code approves the TV. The page also has a Deny button, and a box for the short code when it was typed rather than scanned.
+   - **The phone app, already signed in (later):** the app reads the short code, or opens from the QR link once it is a verified App Link (step 5). It shows the TV's name and code, and approves with one tap. No email is needed.
+5. The TV's next poll gets the same body as `POST /v1/auth/verify`, so the app stores it the same way. The TV then does a first sync (see "First sync on a device").
+
+The web page works before the app supports it and before there is a domain, so only the TV screen depends on step 3.
+
+### API
+
+| Method and path | Sign-in | Request | Success |
+|---|---|---|---|
+| `POST /v1/auth/device` | no | `{device_name}` | 200 `{device_code, user_code, verification_uri, verification_uri_complete, expires_in, interval}` |
+| `POST /v1/auth/device/token` | no | `{device_code}` | 200 `{token, user}`, once |
+| `GET /v1/auth/device/{user_code}` | yes | | 200 `{device_name, user_code, expires_at}`, for the app's confirmation screen |
+| `POST /v1/auth/device/approve` | yes | `{user_code, approve}` | 204. `approve: false` denies |
+
+Until the TV is approved, `/token` returns 400 with one of these codes, in the usual error format:
+
+| Code | Meaning | The TV |
+|---|---|---|
+| `authorization_pending` | Not approved yet | Polls again after `interval` |
+| `slow_down` | Polled faster than `interval` | Adds 5 seconds to its interval |
+| `expired_token` | Expired, unknown, or already used | Starts again with a new code |
+| `access_denied` | The user denied it | Shows that, and offers to start again |
+
+To the phone, an unknown, expired, used or denied user code is always 404 `invalid_user_code`.
+
+### Approval page
+
+- `GET /device` and `GET /device?code=WDJBMJHT`, server-rendered like the admin pages, with the same strict CSP, form tokens and Origin check, and no JavaScript.
+- Page 1 shows the TV's name, when it started and the warning "Only continue if you started this on your own TV, just now". It asks for an email, then sends a code through the usual rules and limits. It also has a Deny button.
+- Page 2 asks for the emailed code. The right code signs in to that account, creating it if it is new, just like the app, and approves the TV. No session is left in the browser.
+- Wrong user codes are limited to 10 per hour per IP.
+
+### Rules
+
+- The user code is 8 letters from `BCDFGHJKLMNPQRSTVWXZ` (no vowels, so no words, and nothing that looks like a digit), shown as `XXXX-XXXX`. Typing it ignores case, spaces and the dash.
+- The device code is 32 random bytes, and only its SHA-256 hash is stored, like session tokens.
+- Both last 10 minutes. A device code gets at most one token: approving and claiming are atomic.
+- The session is created when the TV claims it, so its token is never stored. It is an ordinary session with the TV's name: it lists under the user's sessions and on the admin pages, and signs out the same way.
+- Starting a sign-in is limited to 20 per hour per IP. In the app, wrong user codes are limited to 10 per hour per session.
+- Every approval screen, web or app, names the TV and shows its code before approving. Otherwise someone could send a user a QR code for their own TV and get it signed in to the user's account.
+- The page addresses come from a new setting, `PUBLIC_BASE_URL`: https and no path, or in development http, defaulting to `http://localhost:<port>`. The domain is not hardcoded.
+- Polls may come up to a second early, as timers on TVs are not exact. An approved TV gets its token even when it polls early.
+- The web page has no form tokens, because it keeps no session: approving needs the emailed code, and forms from other sites are refused by their `Origin`, so another site cannot deny a TV's sign-in.
+
+### Tables
+
+- `device_logins`: `id` uuid, `device_code_hash` unique, `user_code` unique, `device_name`, `request_ip`, `created_at`, `expires_at`, `last_polled_at`, `user_id` (cascade on delete, set on approval), `approved_at`, `denied_at`, `claimed_at`. Rows over a day old are deleted with the other cleanup.
+- `device_code_misses`: `subject` (`ip:<address>` for the web page, `session:<id>` for the app), `created_at`. One row per wrong user code, for the limit. Rows over an hour old are deleted with the other cleanup.
+
+### Code
+
+- `internal/auth/device.go` holds the rules. `internal/httpapi/device.go` adds the API, and the new `internal/devicepage` package the web page, built like the admin pages with `html/template` and `embed`, no JavaScript and no new dependencies.
+- The fourth migration adds both tables. `httpapi.New` now takes an `Options` struct.
+
+### Done when
+
+With the server running locally, a test can start a TV sign-in, poll it, approve it on the web page with an emailed code and through the app API, get a working token on the next poll, and not get one a second time. Tests also cover expiry, denial, wrong codes and their limits, polling too fast, and the approving account being deleted. The web page is checked in a real browser.
+
+### Still open
+
+- The domain. `radiocloudnetwork.com` is planned but not bought.
+
+## Step 6: admin pages
+
+A few HTML pages built into the server, for looking after accounts once it is hosted. They work the same in development. Adminer stays for local work on the database.
+
+### Admins
+
+- Admins are the addresses in `ADMIN_EMAILS`, comma-separated. There is no admin role in the database and no page that makes admins.
+- The list is checked on every request, so removing an address ends that admin's access at once.
+- With `ADMIN_EMAILS` empty, `/admin` does not exist (404).
+
+### Signing in
+
+- `/admin/login` takes an email and sends a code through the same rules and limits as the app. For an address that is not an admin it shows the same page but sends nothing, so the page does not reveal who is an admin.
+- The code is checked like the app's (including the development code), but creates no user and no app session.
+- An admin session is a random token in a cookie, `HttpOnly`, `SameSite=Strict`, path `/admin`, and `Secure` everywhere except development (browsers drop `Secure` cookies over plain HTTP from any address but `localhost`). Only its hash is stored, in `admin_sessions`. It lasts 12 hours and is not extended.
+- Every form that changes something carries a token derived from the session token, and the server checks it.
+
+### Pages
+
+Server-rendered with `html/template` and one CSS file, both built into the binary with `embed`. No JavaScript and no new dependencies. Pages send a strict `Content-Security-Policy` and cannot be framed.
+
+| Page | Shows | Actions |
+|---|---|---|
+| `/admin/users` | Email, created, last active, stations, devices. Search by part of the email, 50 per page | |
+| `/admin/users/{id}` | The same, plus each device's name, created and last used | Sign a device out. Delete the account, confirmed by typing its email |
+| `/admin/users/{id}/stations` | The user's stations in their order: name, stream URL, country, tags, added. Read-only | |
+| `/admin/stations` | Every station over all libraries, once per station ID: the most common name, stream URL and country, a custom mark, and how many users have it. Most common first, search by name or stream URL, 50 per page. No user is named | |
+| `/admin/stations/{id}` | The station, and each user who has it with their own name, stream and added time. Each view is recorded | |
+| `/admin/audit` | Admin actions, newest first, 50 per page | |
+
+The users and user pages show only station counts. Stations are on their own page, linked from the user's page, so that opening them is a deliberate step, and every view is recorded. Admins cannot change stations: that would only cause conflicts on the user's devices.
+
+### Audit log
+
+`admin_audit`: `id`, `at`, `admin_email`, `action` (`sign_in`, `sign_out`, `sign_out_device`, `delete_user`, `view_stations`, `view_station_users`), `target_user_id`, `target_email`, `detail`, `ip`. It has no foreign key, so entries outlive deleted accounts. Deleting an account and recording it happen in one transaction, and so do reading a user's stations, or a station's users, and recording the view.
+
+### Code
+
+- A new `internal/admin` package, mounted under `/admin/` by `internal/httpapi`, so requests are logged the same way.
+- `internal/auth` gains a way to check a code without creating a session, and to delete an account inside a caller's transaction.
+- A third migration adds `admin_sessions` and `admin_audit`.

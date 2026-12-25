@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/armanmaurya/InternetRadio-cloud/internal/database/dbtest"
@@ -387,5 +388,81 @@ func TestCleanup(t *testing.T) {
 	}
 	if _, _, err := f.Authenticate(t.Context(), token); err != nil {
 		t.Error(err)
+	}
+}
+
+func TestDevCode(t *testing.T) {
+	f := setup(t, 100)
+	ctx := t.Context()
+
+	// Off unless allowed.
+	f.request(alice)
+	if _, _, err := f.Verify(ctx, alice, "000000", "Phone"); !errors.Is(err, ErrInvalidCode) {
+		t.Fatalf("dev code without AllowDevCode: %v", err)
+	}
+
+	f.AllowDevCode("000000")
+	if _, _, err := f.Verify(ctx, bob, "000000", "Phone"); !errors.Is(err, ErrInvalidCode) {
+		t.Errorf("dev code with no code requested: %v", err)
+	}
+	if _, _, err := f.Verify(ctx, alice, "000000", "Phone"); err != nil {
+		t.Errorf("dev code: %v", err)
+	}
+	if _, _, err := f.Verify(ctx, alice, "000000", "Phone"); !errors.Is(err, ErrInvalidCode) {
+		t.Errorf("dev code used twice: %v", err)
+	}
+
+	// The real code still works, and the attempt limit still applies.
+	f.pass(time.Minute)
+	if _, _, err := f.Verify(ctx, alice, f.request(alice), "Phone"); err != nil {
+		t.Errorf("real code with dev code allowed: %v", err)
+	}
+	f.pass(time.Minute)
+	f.request(alice)
+	for range maxAttempts {
+		f.Verify(ctx, alice, "999999", "Phone")
+	}
+	if _, _, err := f.Verify(ctx, alice, "000000", "Phone"); !errors.Is(err, ErrInvalidCode) {
+		t.Errorf("dev code after too many wrong tries: %v", err)
+	}
+}
+
+func TestCheckCode(t *testing.T) {
+	f := setup(t, 100)
+	ctx := t.Context()
+	code := f.request(alice)
+
+	if _, err := f.CheckCode(ctx, alice, "999999"); !errors.Is(err, ErrInvalidCode) {
+		t.Errorf("wrong code: %v", err)
+	}
+	if n := f.count(`SELECT attempts FROM otps`); n != 1 {
+		t.Errorf("attempts = %d, want the wrong try counted", n)
+	}
+	email, err := f.CheckCode(ctx, " Alice@Example.com", code)
+	if err != nil || email != alice {
+		t.Errorf("CheckCode = %q, %v", email, err)
+	}
+	if _, err := f.CheckCode(ctx, alice, code); !errors.Is(err, ErrInvalidCode) {
+		t.Errorf("code used twice: %v", err)
+	}
+	if n := f.count(`SELECT count(*) FROM users`) + f.count(`SELECT count(*) FROM sessions`); n != 0 {
+		t.Errorf("CheckCode created %d users or sessions", n)
+	}
+}
+
+func TestDeleteAccountWith(t *testing.T) {
+	f := setup(t, 100)
+	ctx := t.Context()
+	_, user := f.signIn(alice, "Phone")
+
+	failure := errors.New("audit failed")
+	err := f.DeleteAccountWith(ctx, user.ID, func(context.Context, pgx.Tx) error { return failure })
+	if !errors.Is(err, failure) || f.count(`SELECT count(*) FROM users`) != 1 {
+		t.Fatalf("a failing step must keep the account: %v", err)
+	}
+	ran := false
+	err = f.DeleteAccountWith(ctx, user.ID, func(context.Context, pgx.Tx) error { ran = true; return nil })
+	if err != nil || !ran || f.count(`SELECT count(*) FROM users`) != 0 {
+		t.Errorf("DeleteAccountWith: %v, ran %v", err, ran)
 	}
 }

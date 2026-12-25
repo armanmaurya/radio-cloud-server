@@ -26,23 +26,50 @@ type api struct {
 	library   *library.Service
 	log       *slog.Logger
 	proxyHops int
+	publicURL string
 }
 
-// New returns the API's handler. proxyHops is the number of trusted proxies in
-// front of the server, which decides how the client's IP address is found.
-func New(accounts *auth.Service, stations *library.Service, log *slog.Logger, proxyHops int) http.Handler {
-	a := &api{auth: accounts, library: stations, log: log, proxyHops: proxyHops}
+// Options configures the API.
+type Options struct {
+	Auth    *auth.Service
+	Library *library.Service
+	Log     *slog.Logger
+	// ProxyHops is the number of trusted proxies in front of the server, which
+	// decides how the client's IP address is found.
+	ProxyHops int
+	// PublicURL is the server's address as phones reach it, with no path.
+	PublicURL string
+	// Admin, if not nil, serves the admin pages under /admin/.
+	Admin http.Handler
+	// DevicePage, if not nil, serves the TV sign-in approval page under /device.
+	DevicePage http.Handler
+}
+
+// New returns the API's handler.
+func New(o Options) http.Handler {
+	a := &api{auth: o.Auth, library: o.Library, log: o.Log, proxyHops: o.ProxyHops, publicURL: o.PublicURL}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", a.health)
 	mux.HandleFunc("POST /v1/auth/code", a.requestCode)
 	mux.HandleFunc("POST /v1/auth/verify", a.verify)
+	mux.HandleFunc("POST /v1/auth/device", a.startDevice)
+	mux.HandleFunc("POST /v1/auth/device/token", a.pollDevice)
+	mux.HandleFunc("GET /v1/auth/device/{user_code}", a.signedIn(a.findDevice))
+	mux.HandleFunc("POST /v1/auth/device/approve", a.signedIn(a.decideDevice))
 	mux.HandleFunc("POST /v1/auth/logout", a.signedIn(a.logout))
 	mux.HandleFunc("GET /v1/me", a.signedIn(a.me))
 	mux.HandleFunc("DELETE /v1/me", a.signedIn(a.deleteMe))
 	mux.HandleFunc("GET /v1/me/sessions", a.signedIn(a.sessions))
 	mux.HandleFunc("DELETE /v1/me/sessions/{id}", a.signedIn(a.deleteSession))
 	mux.HandleFunc("POST /v1/me/sync", a.signedIn(a.sync))
+	if o.Admin != nil {
+		mux.Handle("/admin/", o.Admin)
+	}
+	if o.DevicePage != nil {
+		mux.Handle("/device", o.DevicePage)
+		mux.Handle("/device/", o.DevicePage)
+	}
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "There is nothing here.")
 	})
@@ -123,6 +150,8 @@ func (a *api) fail(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, auth.ErrUnauthenticated), errors.Is(err, library.ErrSignedOut):
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		writeError(w, http.StatusUnauthorized, "unauthenticated", "Sign in first.")
+	case errors.Is(err, auth.ErrInvalidUserCode):
+		writeError(w, http.StatusNotFound, "invalid_user_code", "That code is wrong, has expired or was already used.")
 	case errors.Is(err, auth.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "Not found.")
 	default:

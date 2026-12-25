@@ -1,0 +1,33 @@
+{{define "layout"}}<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>{{template "title" .}} · Radio Cloud admin</title>
+<link rel="stylesheet" href="/admin/static/admin.css">
+</head>
+<body>
+<header>
+  <strong>Radio Cloud admin</strong>
+  {{if .Admin}}
+  <nav>
+    <a href="/admin/users"{{if eq .Nav "users"}} aria-current="page"{{end}}>Users</a>
+    <a href="/admin/stations"{{if eq .Nav "stations"}} aria-current="page"{{end}}>Stations</a>
+    <a href="/admin/audit"{{if eq .Nav "audit"}} aria-current="page"{{end}}>Audit log</a>
+  </nav>
+  <form method="post" action="/admin/logout" class="signout">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <span>{{.Admin}}</span>
+    <button type="submit">Sign out</button>
+  </form>
+  {{end}}
+</header>
+<main>
+{{if .Notice}}<p class="notice" role="status">{{.Notice}}</p>{{end}}
+{{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
+{{template "content" .}}
+</main>
+</body>
+</html>
+{{end}}
