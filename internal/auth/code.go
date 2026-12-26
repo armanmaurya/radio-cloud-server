@@ -114,6 +114,7 @@ func (s *Service) limitWait(ctx context.Context, tx pgx.Tx, email string, ip net
 		{"email", email, 1, time.Minute},
 		{"email", email, 5, time.Hour},
 		{"request_ip", ip, 20, time.Hour},
+		{"request_ip", ip, 30, 24 * time.Hour},
 	} {
 		// The count-th newest code leaving the window frees up a place.
 		err := check(`SELECT extract(epoch FROM created_at + $2::interval - now())::float8

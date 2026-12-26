@@ -262,6 +262,23 @@ func TestIPLimit(t *testing.T) {
 	}
 }
 
+func TestIPDailyLimit(t *testing.T) {
+	f := setup(t, 90)
+	for i := range 30 {
+		if i == 20 {
+			f.pass(time.Hour) // clear of the hourly limit
+		}
+		f.request(fmt.Sprintf("u%d@example.com", i))
+	}
+	f.pass(2 * time.Hour)
+	f.wantLimited(alice, home, 21*time.Hour) // the first was 3 hours ago
+	if err := f.RequestCode(t.Context(), alice, netip.MustParseAddr("203.0.113.8")); err != nil {
+		t.Errorf("another address was limited: %v", err)
+	}
+	f.pass(21 * time.Hour)
+	f.request(bob)
+}
+
 func TestDailyLimitWithParallelRequests(t *testing.T) {
 	f := setup(t, 5)
 	var wg sync.WaitGroup

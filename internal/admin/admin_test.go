@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -22,18 +23,22 @@ import (
 	"github.com/armanmaurya/InternetRadio-cloud/internal/library"
 )
 
-const boss, alice = "boss@example.com", "alice@example.com"
+const (
+	boss, alice = "boss@example.com", "alice@example.com"
+	password    = "0123456789abcdef0123456789abcdef"
+)
 
 type outbox struct {
 	mu    sync.Mutex
 	codes map[string]string
+	err   error
 }
 
 func (o *outbox) SendCode(_ context.Context, to, code string, _ time.Duration) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.codes[to] = code
-	return nil
+	return o.err
 }
 
 func (o *outbox) code(to string) string {
@@ -62,7 +67,7 @@ func setup(t *testing.T, secure bool) *fixture {
 }
 
 func (f *fixture) handler(admins []string, secure bool) *Handler {
-	return New(Options{DB: f.pool, Auth: f.auth, Admins: admins, Secure: secure,
+	return New(Options{DB: f.pool, Auth: f.auth, Admins: admins, Password: password, Secure: secure,
 		ClientIP: func(*http.Request) netip.Addr { return netip.MustParseAddr("198.51.100.4") },
 		Log:      slog.New(slog.DiscardHandler)})
 }
@@ -96,6 +101,24 @@ func (f *fixture) page(method, path string, form url.Values, wantStatus int) str
 	return string(b)
 }
 
+var passField = regexp.MustCompile(`name="pass" value="([^"]+)"`)
+
+// ask submits the sign-in page and returns the code page and its hidden pass.
+func (f *fixture) ask(email, password string) (body, pass string) {
+	f.t.Helper()
+	body = f.page("POST", "/admin/login", url.Values{"email": {email}, "password": {password}}, 200)
+	m := passField.FindStringSubmatch(body)
+	if m == nil {
+		f.t.Fatal("no pass on the code page")
+	}
+	return body, m[1]
+}
+
+func (f *fixture) enter(email, pass, code string) *http.Response {
+	f.t.Helper()
+	return f.do("POST", "/admin/login/verify", url.Values{"email": {email}, "pass": {pass}, "code": {code}})
+}
+
 func (f *fixture) count(query string, args ...any) (n int) {
 	f.t.Helper()
 	if err := f.pool.QueryRow(f.t.Context(), query, args...).Scan(&n); err != nil {
@@ -114,8 +137,8 @@ func (f *fixture) age() {
 
 func (f *fixture) signIn() {
 	f.t.Helper()
-	f.page("POST", "/admin/login", url.Values{"email": {boss}}, 200)
-	res := f.do("POST", "/admin/login/verify", url.Values{"email": {boss}, "code": {f.mail.code(boss)}})
+	_, pass := f.ask(boss, password)
+	res := f.enter(boss, pass, f.mail.code(boss))
 	if res.StatusCode != http.StatusSeeOther || res.Header.Get("Location") != "/admin/users" {
 		f.t.Fatalf("verify = %d %s", res.StatusCode, res.Header.Get("Location"))
 	}
@@ -190,18 +213,20 @@ func TestSignIn(t *testing.T) {
 	}
 
 	// Someone who is not an admin sees the same page, but no code is sent.
-	notAdmin := f.page("POST", "/admin/login", url.Values{"email": {alice}}, 200)
+	notAdmin, _ := f.ask(alice, password)
 	if !strings.Contains(notAdmin, "a 6-digit code is on its way") || f.mail.code(alice) != "" {
 		t.Error("a non-admin must get the same page and no code")
 	}
 	f.page("POST", "/admin/login", url.Values{"email": {"nonsense"}}, 400)
 
-	f.page("POST", "/admin/login", url.Values{"email": {" Boss@Example.com "}}, 200)
+	_, pass := f.ask(" Boss@Example.com ", password)
 	if f.mail.code(boss) == "" {
 		t.Fatal("no code sent to the admin")
 	}
-	f.page("POST", "/admin/login/verify", url.Values{"email": {boss}, "code": {"999999"}}, 401)
-	res = f.do("POST", "/admin/login/verify", url.Values{"email": {boss}, "code": {f.mail.code(boss)}})
+	if res := f.enter(boss, pass, "wrong"); res.StatusCode != http.StatusUnauthorized {
+		t.Errorf("wrong code = %d", res.StatusCode)
+	}
+	res = f.enter(boss, pass, f.mail.code(boss))
 	if res.StatusCode != http.StatusSeeOther {
 		t.Fatalf("verify = %d", res.StatusCode)
 	}
@@ -230,10 +255,98 @@ func TestSignIn(t *testing.T) {
 	}
 }
 
+// The answer to a code request must be the same for everyone, even when no code
+// can be sent, or it would reveal who is an admin.
+func TestLoginDoesNotRevealAdmins(t *testing.T) {
+	f := setup(t, true)
+	ask := func(email, password string) string {
+		body, pass := f.ask(email, password)
+		if len(pass) != 54 { // 10 digits, a dot and 43 characters
+			t.Errorf("pass has %d characters", len(pass))
+		}
+		return strings.NewReplacer(email, "EMAIL", pass, "PASS").Replace(body)
+	}
+	want := ask(alice, password)
+	for _, bad := range []string{"", "wrong", password + "x"} {
+		if ask(boss, bad) != want {
+			t.Error("the page differs for an admin with a wrong password")
+		}
+	}
+	if f.mail.code(boss) != "" {
+		t.Fatal("a code was sent without the password")
+	}
+	if ask(boss, password) != want {
+		t.Error("the page differs for an admin")
+	}
+	code := f.mail.code(boss)
+	if code == "" {
+		t.Fatal("no code sent")
+	}
+	if ask(boss, password) != want {
+		t.Error("the page differs for an admin at the limit")
+	}
+	if f.mail.code(boss) != code {
+		t.Error("a second code was sent within a minute")
+	}
+	f.age()
+	f.mail.err = errors.New("mail is down")
+	if ask(boss, password) != want {
+		t.Error("the page differs for an admin when sending fails")
+	}
+}
+
+// A code for an admin's address can also be requested through the app, which
+// asks for no password.
+func TestCodeAloneIsNotEnough(t *testing.T) {
+	f := setup(t, true)
+	_, wrong := f.ask(boss, "wrong")
+	_, other := f.ask(alice, password)
+	if err := f.auth.RequestCode(t.Context(), boss, netip.MustParseAddr("203.0.113.9")); err != nil {
+		t.Fatal(err)
+	}
+	code := f.mail.code(boss)
+	key := []byte(password)
+	soon := time.Now().Add(time.Minute)
+	for name, pass := range map[string]string{
+		"none": "", "nonsense": "x.y", "wrong password": wrong, "another address": other,
+		"made for another address": newPass(key, alice, soon),
+		"expired":                  newPass(key, boss, time.Now().Add(-time.Second)),
+		"extended":                 strings.Replace(newPass(key, boss, soon), "1", "2", 1),
+		"empty key":                newPass(nil, boss, soon),
+	} {
+		if res := f.enter(boss, pass, code); res.StatusCode != http.StatusUnauthorized || len(res.Cookies()) > 0 {
+			t.Errorf("%s: got in with %d", name, res.StatusCode)
+		}
+	}
+	if n := f.count(`SELECT attempts FROM otps WHERE email = $1`, boss); n != 0 {
+		t.Errorf("%d attempts counted against the code", n)
+	}
+	if res := f.enter(boss, newPass(key, boss, soon), code); res.StatusCode != http.StatusSeeOther {
+		t.Errorf("a valid pass and code = %d", res.StatusCode)
+	}
+}
+
+// Development may leave the password out.
+func TestNoPassword(t *testing.T) {
+	f := setup(t, false)
+	if !strings.Contains(f.page("GET", "/admin/login", nil, 200), `name="password"`) {
+		t.Error("the sign-in page does not ask for the password")
+	}
+	f.h = New(Options{DB: f.pool, Auth: f.auth, Admins: []string{boss}, Log: slog.New(slog.DiscardHandler),
+		ClientIP: func(*http.Request) netip.Addr { return netip.MustParseAddr("198.51.100.4") }})
+	if strings.Contains(f.page("GET", "/admin/login", nil, 200), `name="password"`) {
+		t.Error("the sign-in page asks for a password that is not set")
+	}
+	_, pass := f.ask(boss, "")
+	if res := f.enter(boss, pass, f.mail.code(boss)); res.StatusCode != http.StatusSeeOther {
+		t.Errorf("sign-in = %d", res.StatusCode)
+	}
+}
+
 func TestInsecureCookieInDevelopment(t *testing.T) {
 	f := setup(t, false)
-	f.page("POST", "/admin/login", url.Values{"email": {boss}}, 200)
-	res := f.do("POST", "/admin/login/verify", url.Values{"email": {boss}, "code": {f.mail.code(boss)}})
+	_, pass := f.ask(boss, password)
+	res := f.enter(boss, pass, f.mail.code(boss))
 	for _, c := range res.Cookies() {
 		if c.Name == cookieName && c.Secure {
 			t.Error("cookie is Secure in development")
@@ -255,8 +368,8 @@ func TestAppCodeOfNonAdminIsNotUsedUp(t *testing.T) {
 func TestDevCodeWorksForAdmins(t *testing.T) {
 	f := setup(t, false)
 	f.auth.AllowDevCode("000000")
-	f.page("POST", "/admin/login", url.Values{"email": {boss}}, 200)
-	if res := f.do("POST", "/admin/login/verify", url.Values{"email": {boss}, "code": {"000000"}}); res.StatusCode != http.StatusSeeOther {
+	_, pass := f.ask(boss, password)
+	if res := f.enter(boss, pass, "000000"); res.StatusCode != http.StatusSeeOther {
 		t.Errorf("dev code = %d", res.StatusCode)
 	}
 }

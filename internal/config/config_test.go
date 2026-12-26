@@ -51,6 +51,7 @@ func TestLoad(t *testing.T) {
 			t.Setenv("TRUSTED_PROXY_HOPS", "")
 			t.Setenv("DEV_SIGNIN_CODE", "")
 			t.Setenv("ADMIN_EMAILS", "")
+			t.Setenv("ADMIN_PASSWORD", "")
 			base := "https://radio.test"
 			if tt.env == dev {
 				base = "" // defaults to localhost
@@ -189,6 +190,38 @@ func TestLoadAdminEmails(t *testing.T) {
 		cfg, err := Load()
 		if (err == nil) != tt.ok || !reflect.DeepEqual(cfg.AdminEmails, tt.want) {
 			t.Errorf("%q: got %q, error %v", tt.value, cfg.AdminEmails, err)
+		}
+	}
+}
+
+func TestLoadAdminPassword(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("DATABASE_URL", "postgres://localhost/test")
+	t.Setenv("OTP_SECRET", secret)
+	t.Setenv("RESEND_API_KEY", "re_real")
+	t.Setenv("EMAIL_FROM", "InternetRadio <login@radio.test>")
+	t.Setenv("PUBLIC_BASE_URL", "https://radio.test")
+	t.Setenv("DEV_SIGNIN_CODE", "")
+
+	const ann = "ann@radio.test"
+	for _, tt := range []struct {
+		env, admins, value, want string
+		ok                       bool
+	}{
+		{"production", ann, secret + "\n", secret, true},
+		{"production", ann, "", "", false},
+		{"production", ann, "short", "", false},
+		{"production", ann, "replace-with-output-of-openssl-rand-hex-32", "", false},
+		{"production", "", "", "", true},
+		{"development", ann, "", "", true},
+		{"development", ann, "short", "", false},
+	} {
+		t.Setenv("APP_ENV", tt.env)
+		t.Setenv("ADMIN_EMAILS", tt.admins)
+		t.Setenv("ADMIN_PASSWORD", tt.value)
+		cfg, err := Load()
+		if (err == nil) != tt.ok || cfg.AdminPassword != tt.want {
+			t.Errorf("%+v: got %q, error %v", tt, cfg.AdminPassword, err)
 		}
 	}
 }

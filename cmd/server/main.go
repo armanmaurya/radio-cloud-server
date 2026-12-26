@@ -85,6 +85,7 @@ func run(args []string) error {
 		DB:       pool,
 		Auth:     service,
 		Admins:   cfg.AdminEmails,
+		Password: cfg.AdminPassword,
 		Secure:   cfg.Env != config.Development,
 		ClientIP: clientIP,
 		Log:      slog.Default(),

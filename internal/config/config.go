@@ -33,6 +33,7 @@ const (
 	placeholderBrevoAPIKey = "xkeysib-your_api_key_here"
 	placeholderDomain      = "your-domain.example"
 	placeholderSecret      = "replace-with-output-of-openssl-rand-hex-32"
+	minAdminPassword       = 32
 )
 
 // Config holds the server's settings.
@@ -62,6 +63,9 @@ type Config struct {
 
 	// AdminEmails may use the admin pages. Empty turns the pages off.
 	AdminEmails []string
+	// AdminPassword is needed as well as an emailed code to sign in to the admin
+	// pages. It may only be empty in development, or with no admins.
+	AdminPassword string
 
 	// PublicBaseURL is the server's address as phones reach it, such as
 	// https://example.com, with no path. TV sign-in links and QR codes use it.
@@ -147,6 +151,15 @@ func Load() (Config, error) {
 			return Config{}, errors.New("ADMIN_EMAILS must be plain addresses separated by commas")
 		}
 		cfg.AdminEmails = append(cfg.AdminEmails, email)
+	}
+
+	cfg.AdminPassword = strings.TrimSpace(os.Getenv("ADMIN_PASSWORD"))
+	if cfg.AdminPassword == "" {
+		if len(cfg.AdminEmails) > 0 && cfg.Env != Development {
+			return Config{}, errors.New("ADMIN_PASSWORD is not set, and ADMIN_EMAILS needs it: generate one with openssl rand -hex 32")
+		}
+	} else if len(cfg.AdminPassword) < minAdminPassword || cfg.AdminPassword == placeholderSecret {
+		return Config{}, errors.New("ADMIN_PASSWORD is too short or still the placeholder: generate one with openssl rand -hex 32")
 	}
 
 	cfg.PublicBaseURL = strings.TrimSuffix(os.Getenv("PUBLIC_BASE_URL"), "/")

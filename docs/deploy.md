@@ -18,6 +18,7 @@ Secret Manager > Create secret, one for each. Paste the value only, with no quot
 | `DATABASE_URL` | Aiven's service URI with `&pool_max_conns=5` added at the end: `postgres://avnadmin:<password>@<host>:<port>/defaultdb?sslmode=require&pool_max_conns=5` |
 | `OTP_SECRET` | A new one, not the one in your `.env`: run `openssl rand -hex 32` |
 | `BREVO_API_KEY` | The Brevo key |
+| `ADMIN_PASSWORD` | For the admin pages. Run `openssl rand -hex 32` again, and keep a copy in your password manager |
 
 `sslmode=require` encrypts the connection but does not check Aiven's certificate. To check it too, see "Stricter database TLS" at the end.
 
@@ -43,7 +44,7 @@ Cloud Run > Deploy container > **Service**.
 
    Leave out `DEV_SIGNIN_CODE`: the server refuses to start with it outside development.
 
-7. **Secrets exposed as environment variables:** `DATABASE_URL`, `OTP_SECRET` and `BREVO_API_KEY`, each from the secret of the same name, version `latest`. If the console says the service account cannot read them, grant it **Secret Manager Secret Accessor**.
+7. **Secrets exposed as environment variables:** `DATABASE_URL`, `OTP_SECRET`, `BREVO_API_KEY` and `ADMIN_PASSWORD`, each from the secret of the same name, version `latest`. If the console says the service account cannot read them, grant it **Secret Manager Secret Accessor**.
 8. **Container > Health checks:** add a startup probe, HTTP, path `/health`. It does not touch the database.
 9. Create. The first build takes a few minutes. The service then starts, but the API fails until the tables exist (step 4).
 
@@ -76,7 +77,7 @@ The app and the TV sign-in QR codes use `https://api.radiocloudnetwork.com`.
 ## 6. Checks
 
 1. `https://api.radiocloudnetwork.com/health` returns `{"status":"ok"}`.
-2. Sign in to `https://api.radiocloudnetwork.com/admin` with an address from `ADMIN_EMAILS`. The code should arrive by email.
+2. Sign in to `https://api.radiocloudnetwork.com/admin` with an address from `ADMIN_EMAILS` and the admin password. The code should arrive by email.
 3. **`TRUSTED_PROXY_HOPS`:** open the Audit log page. The IP on your `sign_in` entry must be your own public IP (search "what is my IP"). If it is a Google address (such as `169.254.…`) or someone else's, the setting is wrong, and IP rate limits will either lump all users together or let clients fake their address. Tell Claude what you see.
 4. In the app, sign in and sync. On a TV, try the QR sign-in.
 

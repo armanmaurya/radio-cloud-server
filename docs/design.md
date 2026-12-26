@@ -82,7 +82,7 @@ Wrong, expired and used codes all return the same 401 `invalid_code`. Hitting a 
 - Checking a code, counting the attempt and consuming the code must be atomic, so parallel requests cannot bypass the limit or reuse a code.
 - Session tokens are 32 random bytes. Only their SHA-256 hash is stored. They are not JWTs, so signing out works at once.
 - Sessions expire after 180 days without use. Using one moves its expiry forward, written at most once a day per session.
-- Code requests are limited to one per minute and 5 per hour per email, and 20 per hour per IP. A server-wide cap per UTC day (`EMAIL_DAILY_LIMIT`, default 90 for Resend and 290 for Brevo, just under their free plans) protects the provider's quota. Brevo does not say when its day starts, so near the cap a little more may be sent in one of Brevo's days. IPv6 addresses are limited and stored by their /64 network, as one user usually controls a whole /64.
+- Code requests are limited to one per minute and 5 per hour per email, and 20 per hour and 30 per 24 hours per IP. A server-wide cap per UTC day (`EMAIL_DAILY_LIMIT`, default 90 for Resend and 290 for Brevo, just under their free plans) protects the provider's quota. Brevo does not say when its day starts, so near the cap a little more may be sent in one of Brevo's days. IPv6 addresses are limited and stored by their /64 network, as one user usually controls a whole /64.
 - Trust `X-Forwarded-For` only as far as `TRUSTED_PROXY_HOPS` says (default 0, ignore it). With n proxies, the client is the n-th entry from the end.
 - Never log codes, tokens or full email addresses, except for the development mailer below.
 - **Fixed development code:** if `DEV_SIGNIN_CODE` is set (6 digits), it is accepted as well as the real code. A code must still have been requested, and expiry and the attempt limit still apply. The server refuses to start with it unless `APP_ENV=development` and `HTTP_ADDR` listens only on loopback (`127.0.0.1`, `[::1]` or `localhost`), so a hosted server cannot accept it. The Android emulator reaches the host's loopback at `10.0.2.2`.
@@ -259,7 +259,7 @@ Typing an email and a code with a TV remote is slow. Instead, the TV shows a QR 
 3. The TV polls with the device code, at the given interval.
 4. The user approves the TV in one of two ways:
    - **Any phone, no app needed (built first):** the QR code opens a page on the server. It names the TV, and the user signs in there with the usual emailed code. Entering the code approves the TV. The page also has a Deny button, and a box for the short code when it was typed rather than scanned.
-   - **The phone app, already signed in (later):** the app reads the short code, or opens from the QR link once it is a verified App Link (step 5). It shows the TV's name and code, and approves with one tap. No email is needed.
+   - **The phone app, already signed in (being built in the app):** the user types the short code, or the QR link opens the app as a verified App Link. It shows the TV's name and code, and approves with one tap. No email is needed. Phones without the app still get the web page.
 5. The TV's next poll gets the same body as `POST /v1/auth/verify`, so the app stores it the same way. The TV then does a first sync (see "First sync on a device").
 
 The web page works before the app supports it and before there is a domain, so only the TV screen depends on step 3.
@@ -313,6 +313,12 @@ To the phone, an unknown, expired, used or denied user code is always 404 `inval
 - `internal/auth/device.go` holds the rules. `internal/httpapi/device.go` adds the API, and the new `internal/devicepage` package the web page, built like the admin pages with `html/template` and `embed`, no JavaScript and no new dependencies.
 - The fourth migration adds both tables. `httpapi.New` now takes an `Options` struct.
 
+### App Links
+
+The QR link `<PUBLIC_BASE_URL>/device?code=…` opens the app when it is installed, through an Android App Link with `autoVerify` on the production host. Android verifies it against `GET /.well-known/assetlinks.json`: always 200 JSON with no redirect, one statement with relation `delegate_permission/common.handle_all_urls` per package.
+
+The packages and their SHA-256 signing fingerprints are hard-coded in `internal/httpapi/assetlinks.go`, as they are public and change only with the signing key: release (`com.armanmaurya.internetradio`, one key for both the FOSS and Play builds) and nightly (`.nightly`). Debug builds (`.debug`) claim only their own development server's host, which cannot be verified, so they are not listed. A new or changed key means a code change and a deploy.
+
 ### Done when
 
 With the server running locally, a test can start a TV sign-in, poll it, approve it on the web page with an emailed code and through the app API, get a working token on the next poll, and not get one a second time. Tests also cover expiry, denial, wrong codes and their limits, polling too fast, and the approving account being deleted. The web page is checked in a real browser.
@@ -333,7 +339,10 @@ A few HTML pages built into the server, for looking after accounts once it is ho
 
 ### Signing in
 
-- `/admin/login` takes an email and sends a code through the same rules and limits as the app. For an address that is not an admin it shows the same page but sends nothing, so the page does not reveal who is an admin.
+- `/admin/login` takes an email and the admin password, and sends a code through the same rules and limits as the app. The password is needed because a 6-digit code alone can be guessed by someone patient, and so that access to an admin's inbox is not enough.
+- `ADMIN_PASSWORD` is one password for all admins, at least 32 characters. The server refuses to start without it when there are admins, except in development, where it may be left out.
+- If the address is not an admin, the password is wrong, a limit is reached or sending fails, the page looks the same and no code is sent, so it does not reveal who is an admin. The last two are logged. Only an admin with the right password causes an email, so response time reveals nothing useful either.
+- The code form carries a signed proof that the password was given for that address, valid for 10 minutes. Without it a code requested through the app, which asks for no password, would be enough. Guesses without the proof do not count against a code.
 - The code is checked like the app's (including the development code), but creates no user and no app session.
 - An admin session is a random token in a cookie, `HttpOnly`, `SameSite=Strict`, path `/admin`, and `Secure` everywhere except development (browsers drop `Secure` cookies over plain HTTP from any address but `localhost`). Only its hash is stored, in `admin_sessions`. It lasts 12 hours and is not extended.
 - Every form that changes something carries a token derived from the session token, and the server checks it.

@@ -5,6 +5,7 @@ package admin
 import (
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"embed"
 	"encoding/base64"
@@ -13,7 +14,6 @@ import (
 	"html/template"
 	"io/fs"
 	"log/slog"
-	"math"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -38,6 +38,9 @@ type Options struct {
 	DB     *pgxpool.Pool
 	Auth   *auth.Service
 	Admins []string // in standard form, see auth.NormalizeEmail
+	// Password is asked for before a code is sent. Empty means none is needed,
+	// which config only allows in development.
+	Password string
 	// Secure marks the cookie HTTPS-only. Browsers only accept that over HTTPS
 	// or from localhost, so it is off in development.
 	Secure   bool
@@ -50,6 +53,7 @@ type Handler struct {
 	db       *pgxpool.Pool
 	auth     *auth.Service
 	admins   []string
+	password string
 	secure   bool
 	clientIP func(*http.Request) netip.Addr
 	log      *slog.Logger
@@ -62,7 +66,7 @@ func New(o Options) *Handler {
 	if len(o.Admins) == 0 {
 		return nil
 	}
-	h := &Handler{db: o.DB, auth: o.Auth, admins: o.Admins, secure: o.Secure, clientIP: o.ClientIP, log: o.Log,
+	h := &Handler{db: o.DB, auth: o.Auth, admins: o.Admins, password: o.Password, secure: o.Secure, clientIP: o.ClientIP, log: o.Log,
 		pages: map[string]*template.Template{}}
 	funcs := template.FuncMap{"when": when, "add": func(a, b int) int { return a + b }}
 	for _, page := range []string{"login", "code", "users", "user", "stations", "allstations", "station", "audit", "error"} {
@@ -190,50 +194,85 @@ func (h *Handler) loginPage(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
 		return
 	}
-	h.render(w, http.StatusOK, "login", page{})
+	h.renderLogin(w, http.StatusOK, "")
 }
 
-// requestCode sends a code only to admins, but answers the same for anyone so
-// that the page does not reveal who is an admin.
+func (h *Handler) renderLogin(w http.ResponseWriter, status int, problem string) {
+	h.render(w, status, "login", page{Error: problem, Data: map[string]any{"Password": h.password != ""}})
+}
+
+func (h *Handler) renderCode(w http.ResponseWriter, status int, email, pass, problem string) {
+	h.render(w, status, "code", page{Error: problem, Data: map[string]any{"Email": email, "Pass": pass}})
+}
+
+// requestCode sends a code only to admins who gave the password, but answers
+// the same for anyone so that the page does not reveal who is an admin or
+// whether the password was right. That includes when a limit is reached or
+// sending fails, which are only logged.
 func (h *Handler) requestCode(w http.ResponseWriter, r *http.Request) {
 	email, err := auth.NormalizeEmail(r.PostFormValue("email"))
 	if err != nil {
-		h.render(w, http.StatusBadRequest, "login", page{Error: "That is not a valid email address."})
+		h.renderLogin(w, http.StatusBadRequest, "That is not a valid email address.")
 		return
 	}
-	if h.isAdmin(email) {
+	key := []byte(rand.Text()) // makes a pass that will not be accepted
+	if h.isAdmin(email) && h.rightPassword(r.PostFormValue("password")) {
+		key = []byte(h.password)
 		err := h.auth.RequestCode(r.Context(), email, h.clientIP(r))
 		var limited *auth.RateLimitError
 		if errors.As(err, &limited) {
-			minutes := int(math.Ceil(limited.RetryAfter.Minutes()))
-			h.render(w, http.StatusTooManyRequests, "login",
-				page{Error: fmt.Sprintf("Too many codes requested. Try again in %d minutes.", minutes)})
-			return
-		}
-		if err != nil {
-			h.fail(w, r, err)
-			return
+			h.log.Warn("admin code not sent: limit reached", "retry_after", limited.RetryAfter.Round(time.Second))
+		} else if err != nil {
+			h.log.Error("admin code not sent", "error", err)
 		}
 	}
-	h.render(w, http.StatusOK, "code", page{Data: email})
+	h.renderCode(w, http.StatusOK, email, newPass(key, email, time.Now().Add(passLifetime)), "")
+}
+
+// rightPassword compares hashes, so that timing does not reveal the length.
+func (h *Handler) rightPassword(given string) bool {
+	a, b := sha256.Sum256([]byte(strings.TrimSpace(given))), sha256.Sum256([]byte(h.password))
+	return h.password == "" || hmac.Equal(a[:], b[:])
+}
+
+// passLifetime is as long as a code lasts.
+const passLifetime = 10 * time.Minute
+
+// newPass returns proof, for the code form, that the password was given for
+// email. Without it a code requested through the app would get an admin in with
+// no password.
+func newPass(key []byte, email string, expires time.Time) string {
+	until := strconv.FormatInt(expires.Unix(), 10)
+	m := hmac.New(sha256.New, key)
+	m.Write([]byte("admin login\x00" + email + "\x00" + until))
+	return until + "." + base64.RawURLEncoding.EncodeToString(m.Sum(nil))
+}
+
+func (h *Handler) validPass(pass, email string) bool {
+	until, _, _ := strings.Cut(pass, ".")
+	n, err := strconv.ParseInt(until, 10, 64)
+	expires := time.Unix(n, 0)
+	return err == nil && time.Now().Before(expires) &&
+		hmac.Equal([]byte(pass), []byte(newPass([]byte(h.password), email, expires)))
 }
 
 func (h *Handler) verify(w http.ResponseWriter, r *http.Request) {
 	email, err := auth.NormalizeEmail(r.PostFormValue("email"))
 	if err != nil {
-		h.render(w, http.StatusBadRequest, "login", page{Error: "That is not a valid email address."})
+		h.renderLogin(w, http.StatusBadRequest, "That is not a valid email address.")
 		return
 	}
-	wrong := page{Data: email, Error: "That code is wrong or has expired."}
-	// Checked first, so a code requested in the app for another address is not
-	// used up here.
-	if !h.isAdmin(email) {
-		h.render(w, http.StatusUnauthorized, "code", wrong)
+	pass := r.PostFormValue("pass")
+	const wrong = "That did not work. The code may be wrong or expired, or the email or password was wrong."
+	// Checked first, so a code requested in the app is not used up here, and
+	// guesses without the password do not count against a real code.
+	if !h.isAdmin(email) || !h.validPass(pass, email) {
+		h.renderCode(w, http.StatusUnauthorized, email, pass, wrong)
 		return
 	}
 	if _, err := h.auth.CheckCode(r.Context(), email, strings.TrimSpace(r.PostFormValue("code"))); err != nil {
 		if errors.Is(err, auth.ErrInvalidCode) {
-			h.render(w, http.StatusUnauthorized, "code", wrong)
+			h.renderCode(w, http.StatusUnauthorized, email, pass, wrong)
 		} else {
 			h.fail(w, r, err)
 		}
