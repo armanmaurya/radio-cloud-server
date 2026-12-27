@@ -1,7 +1,6 @@
 package library
 
 import (
-	"cmp"
 	"encoding/json"
 	"maps"
 	"reflect"
@@ -16,8 +15,7 @@ type change struct {
 	Op string `json:"op"`
 	ID string `json:"id"`
 
-	// For add, the new station. For remove, the station as the device knew it.
-	Station  *Station  `json:"station"`
+	Station  *Station  `json:"station"` // for add
 	Position string    `json:"position"`
 	AddedAt  time.Time `json:"added_at"`
 
@@ -61,20 +59,13 @@ type row struct {
 	ownGone  bool // removed by this same batch
 }
 
-// Conflicts can also be about these, besides the names in fields.
-const (
-	fieldPosition = "position"
-	fieldRemoved  = "removed" // true for the side that removed the station
-)
-
-type fieldKey struct{ id, field string }
-
 // applier works out what a batch of changes does to the stations in rows and the
 // songs in tracks. It only changes memory, so a repeated batch can be run again
-// to find its conflicts and then thrown away.
+// to find what it refused and then thrown away.
 //
-// It never settles a conflict: whenever the account no longer matches what the
-// device's change was based on, the change is left out and reported instead.
+// The first change to arrive wins. One that no longer fits what the account has
+// is left out without a word, as the answer always has the account's side. What
+// the user adds always counts: devices never send an add for an old copy.
 type applier struct {
 	rows   map[string]*row
 	live   int // stations in the library
@@ -83,12 +74,14 @@ type applier struct {
 	since  int64
 
 	tracks      map[string]*trackRow
-	sentTracks  []string // the IDs of all songs in the batch
-	liveTracks  int      // like live and total
+	liveTracks  int // like live and total
 	totalTracks int
 
-	conflicts map[fieldKey]Conflict
-	refused   []Refusal
+	removedStations []string       // whose songs go too
+	otherTracks     map[string]int // songs that are not in the batch, by station
+
+	sentStations, sentTracks []string // the IDs of all in the batch
+	refused                  []Refusal
 }
 
 func (a *applier) apply(index int, c change) {
@@ -101,7 +94,7 @@ func (a *applier) apply(index int, c change) {
 	case "move":
 		reason = a.move(c)
 	case "remove":
-		reason = a.remove(c)
+		a.remove(c)
 	case "star":
 		reason = a.star(c)
 	case "edit_track":
@@ -123,24 +116,18 @@ func (a *applier) add(c change) (refusal string) {
 	c.Station.Tags, c.Station.LanguageCodes = orEmpty(c.Station.Tags), orEmpty(c.Station.LanguageCodes)
 
 	r := a.rows[c.ID]
-	if r != nil && !r.removed { // both have it: report everything that differs
-		a.forget(c.ID)
-		for name, f := range fields {
-			account, device := f.get(&r.station), f.get(c.Station)
-			a.settle(c.ID, name, f.equal(account, device), account, device)
-		}
-		a.settle(c.ID, fieldPosition, r.position == c.Position, r.position, c.Position)
-		return ""
-	}
-	if r != nil && !r.ownGone && r.version > a.since {
-		a.settle(c.ID, fieldRemoved, false, true, false) // the device did not know
+	if r != nil && !r.removed {
 		return ""
 	}
 
 	if a.repeat {
-		// The first run stored this station unless the library was full.
-		if r == nil || !r.ownGone {
+		// The first run stored this station unless the library was full. A newer
+		// marker means that it was removed after that.
+		if r == nil || !r.ownGone && r.version <= a.since {
 			return ReasonLibraryFull
+		}
+		if !r.ownGone {
+			return ""
 		}
 	} else if a.live >= maxStations {
 		return ReasonLibraryFull
@@ -151,7 +138,6 @@ func (a *applier) add(c change) (refusal string) {
 	}
 	a.live++
 	a.rows[c.ID] = &row{station: *c.Station, position: c.Position, addedAt: c.AddedAt, version: r.version, changed: true}
-	a.forget(c.ID)
 	return ""
 }
 
@@ -184,7 +170,6 @@ func (a *applier) edit(c change) (refusal string) {
 
 	r := a.rows[c.ID]
 	if r == nil || r.removed {
-		a.settle(c.ID, fieldRemoved, false, true, false)
 		return ""
 	}
 	updated := r.station
@@ -196,26 +181,10 @@ func (a *applier) edit(c change) (refusal string) {
 	if !updated.valid() { // small edits can add up to too much
 		return ReasonInvalid
 	}
-	for _, e := range edits {
-		f := fields[e.name]
-		account := f.get(&r.station)
-		a.settle(c.ID, e.name, f.equal(account, e.from) || f.equal(account, e.to), account, e.to)
-	}
 	if !reflect.DeepEqual(updated, r.station) {
 		r.station, r.changed = updated, true
 	}
 	return ""
-}
-
-// settle records a conflict over one field, or clears an earlier one that this
-// change has made irrelevant.
-func (a *applier) settle(id, name string, agreed bool, account, device any) {
-	key := fieldKey{id, name}
-	if agreed {
-		delete(a.conflicts, key)
-	} else {
-		a.conflicts[key] = Conflict{ID: id, Field: name, Account: account, Device: device}
-	}
 }
 
 func (a *applier) move(c change) (refusal string) {
@@ -224,46 +193,29 @@ func (a *applier) move(c change) (refusal string) {
 	}
 	r := a.rows[c.ID]
 	if r == nil || r.removed {
-		a.settle(c.ID, fieldRemoved, false, true, false)
 		return ""
 	}
-	a.settle(c.ID, fieldPosition, r.position == c.From || r.position == c.To, r.position, c.To)
 	if r.position == c.From && c.From != c.To {
 		r.position, r.changed = c.To, true
 	}
 	return ""
 }
 
-func (a *applier) remove(c change) (refusal string) {
-	if c.Station == nil {
-		return ReasonInvalid
-	}
-	a.forget(c.ID) // whether to remove it is the only question left
+func (a *applier) remove(c change) {
 	r := a.rows[c.ID]
 	if r == nil || r.removed {
-		return ""
-	}
-	unchanged := r.position == c.Position
-	for _, f := range fields {
-		unchanged = unchanged && f.equal(f.get(&r.station), f.get(c.Station))
-	}
-	if !unchanged { // edited elsewhere since the device last saw it
-		a.settle(c.ID, fieldRemoved, false, false, true)
-		return ""
+		return
 	}
 	a.live--
 	// Blank the details: only the ID is needed from here on.
 	*r = row{addedAt: r.addedAt, version: r.version, removed: true, changed: true, ownGone: true}
-	return ""
+	a.removeSongs(c.ID)
 }
 
-// forget drops the conflicts of a station that later changes made irrelevant.
-func (a *applier) forget(id string) {
-	maps.DeleteFunc(a.conflicts, func(k fieldKey, _ Conflict) bool { return k.id == id })
-}
-
-func (a *applier) sortedConflicts() []Conflict {
-	return slices.SortedFunc(maps.Values(a.conflicts), func(x, y Conflict) int {
-		return cmp.Or(cmp.Compare(x.ID, y.ID), cmp.Compare(x.Field, y.Field))
-	})
+// removedElsewhere reports whether another device removed the station and this
+// one does not know. A device that is just signing in has missed nothing: what
+// it has is its own.
+func (a *applier) removedElsewhere(station string) bool {
+	r := a.rows[station]
+	return r != nil && r.removed && !r.ownGone && a.since > 0 && r.version > a.since
 }

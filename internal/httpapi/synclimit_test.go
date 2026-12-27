@@ -102,12 +102,11 @@ func TestWriteResult(t *testing.T) {
 	full := library.Result{Version: 7, Full: true,
 		Stations:      []library.Entry{{ID: "a", Station: library.Station{Name: "\"<é>\n\x01"}, AddedAt: when}, {ID: "b"}},
 		Removed:       []string{"c", "d"},
-		Conflicts:     []library.Conflict{{ID: "a", Field: "removed", Account: true, Device: false}},
 		Refused:       []library.Refusal{{Index: 3, ID: "e", Op: "add", Reason: "invalid"}},
 		Tracks:        []library.TrackEntry{{ID: "f", Track: library.Track{Title: "t"}, StarredAt: when}},
 		RemovedTracks: []string{"g"},
 	}
-	empty := library.Result{Stations: []library.Entry{}, Removed: []string{}, Conflicts: []library.Conflict{},
+	empty := library.Result{Stations: []library.Entry{}, Removed: []string{},
 		Refused: []library.Refusal{}, Tracks: []library.TrackEntry{}, RemovedTracks: []string{}}
 	for _, r := range []library.Result{full, empty} {
 		whole, err := json.Marshal(r)

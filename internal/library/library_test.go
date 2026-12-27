@@ -128,16 +128,13 @@ func edit(id, field string, from, to any) obj {
 
 func move(id, from, to string) obj { return obj{"op": "move", "id": id, "from": from, "to": to} }
 
-// remove takes the station as the device knows it.
-func remove(id string, s Station, position string) obj {
-	return obj{"op": "remove", "id": id, "station": s, "position": position}
-}
+func remove(id string) obj { return obj{"op": "remove", "id": id} }
 
-// quiet checks that nothing was refused or in conflict.
+// quiet checks that nothing was refused.
 func quiet(t *testing.T, r Result) Result {
 	t.Helper()
-	if len(r.Refused)+len(r.Conflicts) > 0 {
-		t.Fatalf("refused %+v, conflicts %+v", r.Refused, r.Conflicts)
+	if len(r.Refused) > 0 {
+		t.Fatalf("refused %+v", r.Refused)
 	}
 	return r
 }
@@ -154,13 +151,6 @@ func wantRemoved(t *testing.T, r Result, ids ...string) {
 	t.Helper()
 	if !slices.Equal(r.Removed, ids) {
 		t.Errorf("removed = %v, want %v", r.Removed, ids)
-	}
-}
-
-func wantConflict(t *testing.T, r Result, field string, account, device any) {
-	t.Helper()
-	if len(r.Conflicts) != 1 || !reflect.DeepEqual(r.Conflicts[0], Conflict{jazz, field, account, device}) {
-		t.Errorf("conflicts = %+v, want %s: %v / %v", r.Conflicts, field, account, device)
 	}
 }
 
@@ -206,38 +196,50 @@ func TestDifferentDetailsMerge(t *testing.T) {
 	}
 }
 
-func TestUserChoosesBetweenEdits(t *testing.T) {
+// Of two changes to the same detail, the first to arrive wins.
+func TestFirstEditWins(t *testing.T) {
 	phone, tv := twoDevices(t)
-	quiet(t, phone.sync(edit(jazz, "name", "Jazz", "Mine")))
+	version := quiet(t, phone.sync(edit(jazz, "name", "Jazz", "Mine"))).Version
 
-	r := tv.sync(edit(jazz, "name", "Jazz", "Theirs"))
-	wantConflict(t, r, "name", "Mine", "Theirs")
-	if got := only(t, r); got.Station.Name != "Mine" {
-		t.Errorf("account now has %q", got.Station.Name)
+	r := quiet(t, tv.sync(edit(jazz, "name", "Jazz", "Theirs")))
+	if got := only(t, r); got.Station.Name != "Mine" || r.Version != version {
+		t.Errorf("account now has %q, version %d", got.Station.Name, r.Version)
+	}
+	// Now that the TV knows the new name, it can change it.
+	if got := only(t, quiet(t, tv.sync(edit(jazz, "name", "Mine", "Theirs")))); got.Station.Name != "Theirs" {
+		t.Errorf("the edit was not applied: %q", got.Station.Name)
 	}
 
-	// The account changes again before the user answers: ask again.
-	quiet(t, phone.sync(edit(jazz, "name", "Mine", "Newest")))
-	wantConflict(t, tv.sync(edit(jazz, "name", "Mine", "Theirs")), "name", "Newest", "Theirs")
-	if got := only(t, quiet(t, tv.sync(edit(jazz, "name", "Newest", "Theirs")))); got.Station.Name != "Theirs" {
-		t.Errorf("the choice was not applied: %q", got.Station.Name)
-	}
-
-	// Both making the same change is not a conflict, and changes nothing.
+	// Both making the same change changes nothing.
 	before := phone.sync().Version
 	if r := quiet(t, phone.sync(edit(jazz, "name", "Old", "Theirs"), move(jazz, "a", "V"))); r.Version != before {
 		t.Error("the version went up although nothing changed")
 	}
 }
 
-func TestLaterChangeSettlesConflict(t *testing.T) {
+// One of two edited details was changed elsewhere, and only that one is left out.
+func TestEditInPart(t *testing.T) {
 	phone, tv := twoDevices(t)
-	quiet(t, phone.sync(edit(jazz, "name", "Jazz", "B")))
-	// Renamed twice while offline: one question, about the last name.
-	wantConflict(t, tv.sync(edit(jazz, "name", "Jazz", "C"), edit(jazz, "name", "C", "D")), "name", "B", "D")
-	quiet(t, tv.sync(edit(jazz, "name", "Jazz", "C"), edit(jazz, "name", "C", "B")))
-	// Renamed and then removed: only the removal is left to ask about.
-	wantConflict(t, tv.sync(edit(jazz, "name", "Jazz", "C"), remove(jazz, station("C"), "V")), "removed", false, true)
+	quiet(t, phone.sync(edit(jazz, "name", "Jazz", "Mine")))
+	c := edit(jazz, "name", "Jazz", "Theirs")
+	c["fields"].(obj)["homepage"] = obj{"from": "", "to": "https://tv.test"}
+	if got := only(t, quiet(t, tv.sync(c))).Station; got.Name != "Mine" || got.Homepage != "https://tv.test" {
+		t.Errorf("got %+v", got)
+	}
+}
+
+func TestSeveralChangesInOneBatch(t *testing.T) {
+	phone, tv := twoDevices(t)
+	quiet(t, phone.sync(edit(jazz, "name", "Jazz", "A"), edit(jazz, "name", "A", "B")))
+	// Renamed twice while offline: neither counts.
+	if got := only(t, quiet(t, tv.sync(edit(jazz, "name", "Jazz", "C"), edit(jazz, "name", "C", "D")))); got.Station.Name != "B" {
+		t.Errorf("name = %q", got.Station.Name)
+	}
+	wantRemoved(t, quiet(t, tv.sync(edit(jazz, "name", "B", "E"), remove(jazz))), jazz)
+	r := quiet(t, tv.sync(add(jazz, station("New")), edit(jazz, "name", "New", "Newer"), move(jazz, "V", "k")))
+	if got := only(t, r); got.Station.Name != "Newer" || got.Position != "k" {
+		t.Errorf("got %+v", got)
+	}
 }
 
 func TestStreamIsOneDetail(t *testing.T) {
@@ -245,40 +247,53 @@ func TestStreamIsOneDetail(t *testing.T) {
 	old := station("Jazz").Stream
 	a, b := Stream{"https://a.test", "https://a.test/r", "AAC", 64}, Stream{"https://b.test", "https://b.test/r", "OGG", 96}
 	quiet(t, phone.sync(edit(jazz, "stream", old, a)))
-	r := tv.sync(edit(jazz, "stream", old, b))
-	wantConflict(t, r, "stream", a, b)
-	if got := only(t, r).Station.Stream; got != a {
+	if got := only(t, quiet(t, tv.sync(edit(jazz, "stream", old, b)))).Station.Stream; got != a {
 		t.Errorf("stream = %+v", got)
 	}
 }
 
-func TestMoveConflict(t *testing.T) {
+func TestFirstMoveWins(t *testing.T) {
 	phone, tv := twoDevices(t)
 	quiet(t, phone.sync(move(jazz, "V", "a")))
-	r := tv.sync(move(jazz, "V", "z"))
-	wantConflict(t, r, "position", "a", "z")
-	if got := only(t, r); got.Position != "a" {
-		t.Errorf("position = %q before the user chose", got.Position)
+	if got := only(t, quiet(t, tv.sync(move(jazz, "V", "z")))); got.Position != "a" {
+		t.Errorf("position = %q, want the first", got.Position)
 	}
 	if got := only(t, quiet(t, tv.sync(move(jazz, "a", "z")))); got.Position != "z" {
-		t.Errorf("position = %q after the user chose", got.Position)
+		t.Errorf("position = %q, want the new one", got.Position)
 	}
 }
 
-// The account's side has to come along even if the device saw it long ago.
-func TestConflictIncludesAccountCopy(t *testing.T) {
+// A device has to learn what became of its change, even if it saw the account's
+// side long ago or the account knows nothing of it.
+func TestAnswerIncludesSentStations(t *testing.T) {
 	phone, _ := twoDevices(t)
-	r := phone.sync(edit(jazz, "name", "Stale", "New"))
-	wantConflict(t, r, "name", "Jazz", "New")
-	if got := only(t, r); got.Station.Name != "Jazz" {
+	if got := only(t, quiet(t, phone.sync(edit(jazz, "name", "Stale", "New")))); got.Station.Name != "Jazz" {
 		t.Errorf("got %+v", got)
 	}
+	only(t, quiet(t, phone.sync(edit(jazz, "name", "Jazz", "Jazz"))))
+	unknown := stationID(2)
+	for name, c := range map[string]obj{
+		"edit": edit(unknown, "name", "a", "b"), "move": move(unknown, "V", "k"), "remove": remove(unknown),
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := quiet(t, phone.sync(c))
+			wantRemoved(t, r, unknown)
+			if len(r.Stations) != 0 || r.Version != 1 {
+				t.Errorf("got %+v", r)
+			}
+		})
+	}
+	// A refused station is not removed: the device keeps it.
+	c := add(unknown, station(" "))
+	wantRemoved(t, phone.sync(c))
+	quiet(t, phone.sync(add(unknown, station("Two")), remove(unknown)))
+	wantRemoved(t, phone.sync(c))
 }
 
 func TestRemove(t *testing.T) {
 	phone, tv := twoDevices(t)
-	wantRemoved(t, quiet(t, phone.sync(remove(jazz, station("Jazz"), "V"))), jazz)
-	wantRemoved(t, quiet(t, tv.sync(remove(jazz, station("Jazz"), "V"))), jazz) // both removed it
+	wantRemoved(t, quiet(t, phone.sync(remove(jazz))), jazz)
+	wantRemoved(t, quiet(t, tv.sync(remove(jazz))), jazz) // both removed it
 
 	var leftovers int
 	err := tv.pool.QueryRow(t.Context(), `SELECT count(*) FROM stations
@@ -296,6 +311,7 @@ func TestRemove(t *testing.T) {
 	wantRemoved(t, r)
 }
 
+// Removing works no matter what happened to the station in the meantime.
 func TestRemovedHereChangedThere(t *testing.T) {
 	for name, changes := range map[string][]any{
 		"edited": {edit(jazz, "name", "Jazz", "New")},
@@ -304,65 +320,158 @@ func TestRemovedHereChangedThere(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			phone, tv := twoDevices(t)
 			quiet(t, phone.sync(changes...))
-			r := tv.sync(remove(jazz, station("Jazz"), "V"))
-			wantConflict(t, r, "removed", false, true)
-			now := only(t, r) // still there
-
-			// It changes again before the user confirms: ask again.
-			quiet(t, phone.sync(edit(jazz, "homepage", "", "https://x.test")))
-			r = tv.sync(remove(jazz, now.Station, now.Position))
-			wantConflict(t, r, "removed", false, true)
-			now = only(t, r)
-			wantRemoved(t, quiet(t, tv.sync(remove(jazz, now.Station, now.Position))), jazz)
+			r := quiet(t, tv.sync(remove(jazz)))
+			wantRemoved(t, r, jazz)
+			if len(r.Stations) != 0 {
+				t.Errorf("still there: %+v", r.Stations)
+			}
+			wantRemoved(t, phone.sync(), jazz)
 		})
 	}
+	// The app may send more than the ID.
+	phone, _ := twoDevices(t)
+	c := remove(jazz)
+	c["station"], c["position"] = station("Something else"), "k"
+	wantRemoved(t, quiet(t, phone.sync(c)), jazz)
 }
 
+// Changing a station does not bring it back if it was removed elsewhere.
 func TestChangedHereRemovedThere(t *testing.T) {
 	for name, change := range map[string]any{
 		"edited": edit(jazz, "name", "Jazz", "New"),
 		"moved":  move(jazz, "V", "k"),
-		"added":  add(jazz, station("Jazz")), // without knowing it was removed
 	} {
 		t.Run(name, func(t *testing.T) {
 			phone, tv := twoDevices(t)
-			quiet(t, phone.sync(remove(jazz, station("Jazz"), "V")))
-			r := tv.sync(change)
-			wantConflict(t, r, "removed", true, false)
-			wantRemoved(t, r, jazz) // stays removed until the device settles it
-			if len(r.Stations) != 0 {
-				t.Errorf("got %+v", r.Stations)
+			version := quiet(t, phone.sync(remove(jazz))).Version
+			r := quiet(t, tv.sync(change))
+			wantRemoved(t, r, jazz)
+			if len(r.Stations) != 0 || r.Version != version {
+				t.Errorf("got %+v", r)
 			}
 			if got := only(t, quiet(t, tv.sync(add(jazz, station("New"))))); got.Station.Name != "New" {
 				t.Errorf("got %+v", got)
 			}
 		})
 	}
-	phone, _ := twoDevices(t)
-	unknown := stationID(2)
-	if r := phone.sync(move(unknown, "V", "k")); len(r.Conflicts) != 1 || !slices.Equal(r.Removed, []string{unknown}) {
-		t.Errorf("moving an unknown station: %+v", r)
+}
+
+// Devices send an add only for what the user added there, so it always counts,
+// even if another device had the same station and removed it.
+func TestAddedHereRemovedThere(t *testing.T) {
+	phone, tv := twoDevices(t)
+	two := stationID(2)
+	quiet(t, phone.sync(add(two, station("Two")), star(song, track("a"))))
+	quiet(t, phone.sync(remove(two), unstar(song)))
+
+	tv.batch++
+	req := tv.request(add(two, station("Mine")), star(song, track("b")))
+	for range 2 {
+		r := quiet(t, tv.send(req))
+		if got := only(t, r); got.Station.Name != "Mine" {
+			t.Errorf("got %+v", got)
+		}
+		wantRemoved(t, r)
+		wantTracks(t, r, []Track{track("b")})
+	}
+	r := quiet(t, phone.sync())
+	only(t, r)
+	wantTracks(t, r, []Track{track("b")})
+
+	// Removed again before the TV got its answer: that is newer.
+	quiet(t, phone.sync(remove(two), unstar(song)))
+	r = quiet(t, tv.send(req))
+	wantRemoved(t, r, two)
+	wantTracks(t, r, nil, song)
+}
+
+// A device signs in with a library of its own. Both are joined: the account's
+// side of what both have stays, and the device loses nothing, not even what was
+// once removed from the account.
+func TestSigningInJoinsLibraries(t *testing.T) {
+	two, three := stationID(2), stationID(3)
+	onTwo := func(title string) Track { s := track(title); s.StationID = two; return s }
+	mine := []any{add(jazz, station("Jazz")), add(two, station("Old name")), add(three, station("Three")),
+		star(trackID(1), track("a")), star(trackID(2), onTwo("b")), star(trackID(3), onTwo("c"))}
+
+	for name, download := range map[string]bool{"downloads first": true, "sends at once": false} {
+		t.Run(name, func(t *testing.T) {
+			phone, _ := twoDevices(t)
+			quiet(t, phone.sync(add(two, station("Two")), star(trackID(1), track("a")), star(trackID(2), onTwo("b"))))
+			quiet(t, phone.sync(remove(jazz), unstar(trackID(2))))
+
+			old := phone.fixture.device(phone.user)
+			if download {
+				r := quiet(t, old.sync())
+				if got := only(t, r); !r.Full || got.Station.Name != "Two" {
+					t.Errorf("got %+v", r)
+				}
+				wantRemoved(t, r) // nothing to delete on the device
+				wantTracks(t, r, nil)
+			}
+			old.batch++
+			req := old.request(mine...)
+			for range 2 { // a repeat gets the same answer
+				r := quiet(t, old.send(req))
+				wantRemoved(t, r)
+				wantTracks(t, r, []Track{track("a"), onTwo("b"), onTwo("c")})
+				names := map[string]string{}
+				for _, e := range r.Stations {
+					names[e.ID] = e.Station.Name
+				}
+				if want := map[string]string{jazz: "Jazz", two: "Two", three: "Three"}; !maps.Equal(names, want) {
+					t.Errorf("stations %v, want %v", names, want)
+				}
+			}
+			if r := quiet(t, phone.sync()); len(r.Stations) != 2 || len(r.Tracks) != 3 {
+				t.Errorf("the phone got %+v", r)
+			}
+		})
 	}
 }
 
+// A song can be saved without having its station in the library. That one stays
+// too, even if the account once removed the station.
+func TestSigningInWithSongOnly(t *testing.T) {
+	phone, _ := twoDevices(t)
+	quiet(t, phone.sync(remove(jazz)))
+	r := quiet(t, phone.fixture.device(phone.user).sync(star(song, track("a"))))
+	wantRemoved(t, r)
+	wantTracks(t, r, []Track{track("a")})
+}
+
+// After signing in, a device is like any other: what is removed elsewhere goes.
+func TestRemovedAfterSigningIn(t *testing.T) {
+	phone, _ := twoDevices(t)
+	old := phone.fixture.device(phone.user)
+	old.batch++
+	req := old.request(add(stationID(2), station("Two")), star(song, track("a")))
+	quiet(t, old.send(req)) // the answer gets lost
+	phone.sync()
+	quiet(t, phone.sync(remove(stationID(2)), unstar(song)))
+	r := quiet(t, old.send(req))
+	wantRemoved(t, r, stationID(2))
+	wantTracks(t, r, nil, song)
+
+	old.since = r.Version
+	quiet(t, phone.sync(remove(jazz)))
+	r = quiet(t, old.sync(edit(jazz, "name", "Jazz", "New"), star(trackID(2), track("b"))))
+	wantRemoved(t, r, jazz)
+	wantTracks(t, r, nil, trackID(2))
+}
+
+// Adding a station that the account has changes nothing.
 func TestAddExisting(t *testing.T) {
 	_, tv := twoDevices(t)
-	if r := quiet(t, tv.sync(add(jazz, station("Jazz")))); r.Version != 1 {
-		t.Error("adding an identical station changed it")
-	}
-
-	other := station("Jazz")
-	other.Name, other.Favicon = "My Jazz", "https://new.test/i.png"
+	other := station("My Jazz")
+	other.Favicon = "https://new.test/i.png"
 	c := add(jazz, other)
 	c["position"] = "k"
-	r := tv.sync(c)
-	want := []Conflict{
-		{jazz, "favicon", "", "https://new.test/i.png"},
-		{jazz, "name", "Jazz", "My Jazz"},
-		{jazz, "position", "V", "k"},
-	}
-	if !reflect.DeepEqual(r.Conflicts, want) || r.Version != 1 {
-		t.Errorf("got %+v", r)
+	for _, c := range []obj{add(jazz, station("Jazz")), c} {
+		r := quiet(t, tv.sync(c))
+		if got := only(t, r); !reflect.DeepEqual(got.Station, station("Jazz")) || got.Position != "V" || r.Version != 1 {
+			t.Errorf("version %d: %+v", r.Version, got)
+		}
 	}
 }
 
@@ -372,28 +481,19 @@ func TestRepeatedBatch(t *testing.T) {
 	quiet(t, tv.sync(edit(jazz, "homepage", "", "https://tv.test")))
 
 	phone.batch++
-	req := phone.request(move(jazz, "V", "k"), add(two, station("Two")), remove(two, station("Two"), "V"), add(three, station("Three")),
+	req := phone.request(move(jazz, "V", "k"), add(two, station("Two")), remove(two), add(three, station("Three")),
 		edit(jazz, "homepage", "", "https://phone.test"))
-	first := phone.send(req) // and the response gets lost
-	wantConflict(t, first, "homepage", "https://tv.test", "https://phone.test")
+	first := quiet(t, phone.send(req)) // and the response gets lost
 
 	tv.sync()
-	quiet(t, tv.sync(move(jazz, "k", "a"), add(two, station("Two again")), remove(three, station("Three"), "V")))
+	quiet(t, tv.sync(move(jazz, "k", "a"), add(two, station("Two again")), remove(three)))
 	again := phone.send(req)
-	// Everything that no longer matches is reported, and nothing is written.
-	var asked []string
-	for _, c := range again.Conflicts {
-		asked = append(asked, c.ID[len(c.ID)-1:]+" "+c.Field)
-	}
-	if want := []string{"1 homepage", "1 position", "2 removed", "3 removed"}; !slices.Equal(asked, want) {
-		t.Errorf("conflicts = %v, want %v", asked, want)
-	}
 	wantRemoved(t, again, three)
 	if len(again.Refused) != 0 || len(again.Stations) != 2 {
 		t.Fatalf("got %+v", again)
 	}
 	for _, s := range again.Stations {
-		if s.ID == jazz && s.Position != "a" || s.ID == two && s.Station.Name != "Two again" {
+		if s.ID == jazz && (s.Position != "a" || s.Station.Homepage != "https://tv.test") || s.ID == two && s.Station.Name != "Two again" {
 			t.Errorf("the repeat undid a newer change: %+v", s)
 		}
 	}
@@ -429,8 +529,7 @@ func TestRefusals(t *testing.T) {
 		"nonsense",
 		obj{"op": "add", "id": 5},
 		obj{"op": "explode", "id": jazz},
-		remove("not-an-id", station("X"), "V"),
-		obj{"op": "remove", "id": jazz},
+		remove("not-an-id"),
 		obj{"op": "add", "id": stationID(9)},
 		badPosition,
 		with(func(s *Station) { s.Name = "  " }),
@@ -517,8 +616,12 @@ func TestLibraryFull(t *testing.T) {
 	req := phone.request(add(stationID(2), station("Two")))
 	wantFull(phone.send(req))
 	wantFull(phone.send(req)) // the same answer when repeated
-	quiet(t, phone.sync(remove(jazz, station("Jazz"), "V"), add(stationID(2), station("Two"))))
+	quiet(t, phone.sync(remove(jazz), add(stationID(2), station("Two"))))
 
+	// It was removed long ago, but the device has it now and must keep it.
+	r := phone.sync(add(jazz, station("Jazz")))
+	wantFull(r)
+	wantRemoved(t, r)
 }
 
 // Markers of removed stations and songs must not fill up an account for good.
@@ -539,7 +642,7 @@ func TestOldestMarkersMakeRoom(t *testing.T) {
 	d := f.device(user)
 	d.since = 2
 	quiet(t, d.sync(add(jazz, station("Jazz")), star(song, track("a")))) // the last free row
-	quiet(t, d.sync(remove(jazz, station("Jazz"), "V"), unstar(song)))
+	quiet(t, d.sync(remove(jazz), unstar(song)))
 
 	count := func(what string, want int, query string) {
 		t.Helper()
@@ -548,7 +651,7 @@ func TestOldestMarkersMakeRoom(t *testing.T) {
 		}
 	}
 	for i := 2; i <= 4; i++ { // one more each time than the oldest version has room for
-		r := quiet(t, d.sync(add(stationID(i), station("New")), star(trackID(i), track("new"))))
+		r := quiet(t, d.sync(add(stationID(i), station("New")), star(trackID(i), track(fmt.Sprint("new", i)))))
 		if len(r.Stations) != 1 || len(r.Tracks) != 1 {
 			t.Fatalf("not added: %+v", r)
 		}
@@ -613,8 +716,8 @@ func TestRequestRules(t *testing.T) {
 	phone, tv := twoDevices(t)
 	for _, req := range []Request{
 		{Since: -1},
-		{Changes: phone.request(remove(jazz, station("Jazz"), "V")).Changes}, // no batch number
-		{Batch: 2, Changes: slices.Repeat(phone.request(remove(jazz, station("Jazz"), "V")).Changes, maxChanges+1)},
+		{Changes: phone.request(remove(jazz)).Changes}, // no batch number
+		{Batch: 2, Changes: slices.Repeat(phone.request(remove(jazz)).Changes, maxChanges+1)},
 	} {
 		if _, err := phone.Sync(t.Context(), phone.user, phone.session, req); !errors.Is(err, ErrInvalidRequest) {
 			t.Errorf("error = %v", err)
@@ -629,7 +732,7 @@ func TestRequestRules(t *testing.T) {
 		t.Errorf("someone else's session: error = %v", err)
 	}
 	quiet(t, stranger.sync(add(jazz, station("Own copy"))))
-	if r := quiet(t, stranger.sync(remove(jazz, station("Own copy"), "V"))); r.Version != 2 {
+	if r := quiet(t, stranger.sync(remove(jazz))); r.Version != 2 {
 		t.Errorf("got %+v", r)
 	}
 	if r := tv.sync(); len(r.Stations)+len(r.Removed) != 0 {
@@ -715,7 +818,7 @@ func (r *replica) act(rng *rand.Rand) {
 		c = add(id, station(word))
 		c["position"] = position
 	case op == 0:
-		c = remove(id, e.Station, e.Position)
+		c = remove(id)
 	case op == 1:
 		c = move(id, e.Position, position)
 	case op == 2:
@@ -729,7 +832,7 @@ func (r *replica) act(rng *rand.Rand) {
 	r.pending = append(r.pending, c)
 }
 
-func (r *replica) exchange(rng *rand.Rand, lose bool) {
+func (r *replica) exchange(lose bool) {
 	if r.sent == nil {
 		r.batch++
 		changes := make([]any, len(r.pending))
@@ -747,7 +850,6 @@ func (r *replica) exchange(rng *rand.Rand, lose bool) {
 	if len(res.Refused) > 0 {
 		r.t.Fatalf("refused: %+v", res.Refused)
 	}
-	mine := maps.Clone(r.library)
 	for _, e := range res.Stations {
 		r.library[e.ID] = e
 	}
@@ -756,33 +858,6 @@ func (r *replica) exchange(rng *rand.Rand, lose bool) {
 	}
 	for _, c := range r.pending { // made since the batch was sent
 		r.local(c)
-	}
-	for _, c := range res.Conflicts {
-		if rng.IntN(2) == 0 { // the user keeps the account's side
-			continue
-		}
-		var choice obj
-		switch {
-		case c.Field == fieldPosition:
-			choice = move(c.ID, c.Account.(string), c.Device.(string))
-		case c.Field == fieldRemoved && c.Device == true:
-			e, ok := r.library[c.ID]
-			if !ok {
-				continue
-			}
-			choice = remove(c.ID, e.Station, e.Position)
-		case c.Field == fieldRemoved:
-			e, ok := mine[c.ID]
-			if !ok {
-				continue
-			}
-			choice = add(c.ID, e.Station)
-			choice["position"] = e.Position
-		default:
-			choice = edit(c.ID, c.Field, c.Account, c.Device)
-		}
-		r.local(choice)
-		r.pending = append(r.pending, choice)
 	}
 }
 
@@ -810,7 +885,7 @@ func converge(f *fixture, seed uint64) {
 		if rng.IntN(3) > 0 {
 			d.act(rng)
 		} else {
-			d.exchange(rng, rng.IntN(3) == 0)
+			d.exchange(rng.IntN(3) == 0)
 		}
 	}
 
@@ -823,7 +898,7 @@ func converge(f *fixture, seed uint64) {
 		for _, d := range devices {
 			before := d.since
 			busy := len(d.pending) > 0 || d.sent != nil
-			d.exchange(rng, false)
+			d.exchange(false)
 			if busy || len(d.pending) > 0 || d.since != before {
 				idle = false
 			}

@@ -58,12 +58,11 @@ type Request struct {
 // Result is what changed in the account after Request.Since, and what became
 // of the device's own changes.
 type Result struct {
-	Version   int64      `json:"version"`
-	Full      bool       `json:"full"` // Stations and Tracks are the whole library
-	Stations  []Entry    `json:"stations"`
-	Removed   []string   `json:"removed"`
-	Conflicts []Conflict `json:"conflicts"`
-	Refused   []Refusal  `json:"refused"`
+	Version  int64     `json:"version"`
+	Full     bool      `json:"full"` // Stations and Tracks are the whole library
+	Stations []Entry   `json:"stations"`
+	Removed  []string  `json:"removed"`
+	Refused  []Refusal `json:"refused"`
 
 	Tracks        []TrackEntry `json:"tracks"`
 	RemovedTracks []string     `json:"removed_tracks"`
@@ -106,17 +105,6 @@ type Entry struct {
 	Station  Station   `json:"station"`
 	Position string    `json:"position"`
 	AddedAt  time.Time `json:"added_at"`
-}
-
-// Conflict is a change that was not applied, because another device changed the
-// same thing first. The device settles it by sending its change again, if it
-// wants to. Field is a detail of the station, "position", or "removed" with true
-// for the side that removed the station.
-type Conflict struct {
-	ID      string `json:"id"`
-	Field   string `json:"field"`
-	Account any    `json:"account"`
-	Device  any    `json:"device"`
 }
 
 // Refusal is a change that cannot be applied as it is.
@@ -168,14 +156,14 @@ func (s *Service) Sync(ctx context.Context, userID, sessionID string, req Reques
 		req.Since = 0
 	}
 
-	result := Result{Refused: []Refusal{}, Conflicts: []Conflict{}, places: s.large}
+	result := Result{Refused: []Refusal{}, places: s.large}
 	ok := false
 	defer func() {
 		if !ok {
 			result.Done()
 		}
 	}()
-	var sentTracks []string
+	var sentStations, sentTracks []string
 	if len(req.Changes) > 0 {
 		a, err := applyChanges(ctx, tx, userID, req, req.Batch <= lastBatch)
 		if err != nil {
@@ -187,12 +175,11 @@ func (s *Service) Sync(ctx context.Context, userID, sessionID string, req Reques
 			}
 		}
 		result.Refused = append(result.Refused, a.refused...)
-		result.Conflicts = append(result.Conflicts, a.sortedConflicts()...)
-		sentTracks = a.sentTracks
+		sentStations, sentTracks = a.sentStations, a.sentTracks
 	}
 
 	result.Version, result.Full = version, req.Since == 0
-	if err := readSince(ctx, tx, userID, req.Since, &result); err != nil {
+	if err := readStations(ctx, tx, userID, req.Since, sentStations, &result); err != nil {
 		return Result{}, err
 	}
 	if err := readTracks(ctx, tx, userID, req.Since, sentTracks, &result); err != nil {
@@ -207,10 +194,9 @@ func (s *Service) Sync(ctx context.Context, userID, sessionID string, req Reques
 
 func applyChanges(ctx context.Context, tx pgx.Tx, userID string, req Request, repeat bool) (*applier, error) {
 	a := &applier{
-		repeat:    repeat,
-		since:     req.Since,
-		conflicts: map[fieldKey]Conflict{},
-		tracks:    map[string]*trackRow{},
+		repeat: repeat,
+		since:  req.Since,
+		tracks: map[string]*trackRow{},
 	}
 	err := tx.QueryRow(ctx, `SELECT count(*) FILTER (WHERE removed_at IS NULL), count(*)
 		FROM stations WHERE user_id = $1`, userID).Scan(&a.live, &a.total)
@@ -223,21 +209,28 @@ func applyChanges(ctx context.Context, tx pgx.Tx, userID string, req Request, re
 		ok bool
 	}
 	changes := make([]parsed, len(req.Changes))
-	var ids []string
+	var ids, removes []string
 	for i, raw := range req.Changes {
 		c, ok := parseChange(raw)
 		changes[i] = parsed{c, ok}
 		if ok && isTrackOp(c.Op) {
 			a.sentTracks = append(a.sentTracks, c.ID)
+			if id, ok := c.Track.station(); ok && c.Op == "star" {
+				ids = append(ids, id) // it may have been removed
+			}
 		} else if ok {
 			ids = append(ids, c.ID)
+			a.sentStations = append(a.sentStations, c.ID)
+			if c.Op == "remove" {
+				removes = append(removes, c.ID)
+			}
 		}
 	}
 	if a.rows, err = loadRows(ctx, tx, userID, ids); err != nil {
 		return nil, err
 	}
 	if len(a.sentTracks) > 0 {
-		if err := a.loadTracks(ctx, tx, userID, a.sentTracks); err != nil {
+		if err := a.loadTracks(ctx, tx, userID, removes); err != nil {
 			return nil, err
 		}
 	}
@@ -246,6 +239,11 @@ func applyChanges(ctx context.Context, tx pgx.Tx, userID string, req Request, re
 			a.apply(i, c.change)
 		} else {
 			a.refused = append(a.refused, Refusal{i, c.ID, c.Op, ReasonInvalid})
+		}
+	}
+	if !repeat { // nothing of a repeat is kept
+		if err := a.dropDuplicates(ctx, tx, userID); err != nil {
+			return nil, err
 		}
 	}
 	return a, nil
@@ -333,45 +331,60 @@ func save(ctx context.Context, tx pgx.Tx, userID, sessionID string, batchNumber,
 	return version, nil
 }
 
-// readSince fills in the stations changed after a version, and always those in
-// conflict, so that the device can base its next change on the account's side.
-func readSince(ctx context.Context, tx pgx.Tx, userID string, since int64, into *Result) error {
-	removed := map[string]bool{}
-	var inConflict []string
-	for _, c := range into.Conflicts {
-		inConflict = append(inConflict, c.ID)
-		if c.Field == fieldRemoved && c.Account == true {
-			removed[c.ID] = true // even if the account never had it
-		}
+// accepted returns those of the sent IDs without a refused change. If the account
+// has none of one, it is removed as far as the device is concerned. A refused one
+// is not: the device keeps what the account could not take.
+func (r *Result) accepted(sent []string) map[string]bool {
+	ids := map[string]bool{}
+	for _, id := range sent {
+		ids[id] = true
 	}
+	for _, refusal := range r.Refused {
+		delete(ids, refusal.ID)
+	}
+	return ids
+}
+
+// readStations fills in the stations changed after a version, and always those
+// the device sent changes for. A change may have been left out, and the device
+// has to learn what the account has instead.
+//
+// A device that is signing in gets what the account has, but not what was once
+// removed: that would delete the user's own stations from it.
+func readStations(ctx context.Context, tx pgx.Tx, userID string, since int64, sent []string, into *Result) error {
+	unknown := into.accepted(sent)
 	rows, err := tx.Query(ctx, `SELECT `+columns+` FROM stations
-		WHERE user_id = $1 AND (version > $2 OR station_id = ANY($3::text[]::uuid[]))
-		ORDER BY position, station_id`, userID, since, inConflict)
+		WHERE user_id = $1 AND (version > $2 AND (removed_at IS NULL OR $2 > 0) OR station_id = ANY($3::text[]::uuid[]))
+		ORDER BY position, station_id`, userID, since, sent)
 	if err != nil {
 		return fmt.Errorf("read changes: %w", err)
 	}
 	defer rows.Close()
 
-	into.Stations = []Entry{}
+	into.Stations, into.Removed = []Entry{}, []string{}
 	for rows.Next() {
 		id, r, err := scanRow(rows)
 		if err != nil {
 			return fmt.Errorf("read changes: %w", err)
 		}
+		if r.removed && r.version <= since && !unknown[id] {
+			continue // refused: the device keeps it
+		}
+		delete(unknown, id)
 		if err := into.grow(len(id)+r.station.size(), r.removed); err != nil {
 			return err
 		}
 		if r.removed {
-			removed[id] = true
+			into.Removed = append(into.Removed, id)
 		} else {
 			into.Stations = append(into.Stations, Entry{id, r.station, r.position, r.addedAt})
 		}
 	}
-	into.Removed = slices.AppendSeq([]string{}, maps.Keys(removed))
-	slices.Sort(into.Removed)
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("read changes: %w", err)
 	}
+	into.Removed = slices.AppendSeq(into.Removed, maps.Keys(unknown))
+	slices.Sort(into.Removed)
 	return nil
 }
 

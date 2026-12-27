@@ -149,7 +149,6 @@ func writeResult(w http.ResponseWriter, r library.Result) {
 	fmt.Fprintf(b, `{"version":%d,"full":%t`, r.Version, r.Full)
 	writeList(b, "stations", r.Stations)
 	writeList(b, "removed", r.Removed)
-	writeList(b, "conflicts", r.Conflicts)
 	writeList(b, "refused", r.Refused)
 	writeList(b, "tracks", r.Tracks)
 	writeList(b, "removed_tracks", r.RemovedTracks)

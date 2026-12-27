@@ -19,7 +19,10 @@ Assumed reason: people use the app on both phone and TV, or switch phones, and t
 - Sync works station by station, not by uploading the whole library.
 - Publishing stations to Radio Browser will be removed from the app, so a station's ID will no longer change.
 - For a signed-in user the server is the source of truth, and the app adapts to the server's design.
-- When two devices change the same thing, the last one to sync wins, and the user is never asked. The server never picks a side: it reports the conflict and the app settles it (see "Applying changes"). Changes that do not clash merge by themselves.
+- The server alone decides what the account holds, and never relies on the app for it. The app sends what the user did, and takes over whatever the server answers. It never settles anything itself, and the user is never asked.
+- When two devices change the same thing, the first change to reach the server wins. Changes that do not clash are both kept.
+- A signed-in device that is behind cannot bring back a removed station by changing it, and loses the station too. What the user adds always counts.
+- Signing in joins the device's library with the account's and never deletes anything from the device, not even what was once removed from the account. Other sync services do the same.
 - Each user has their own copy of a station, at most one per station ID.
 - Volume is not synced. It stays on each device.
 - Work goes step by step, starting with accounts, database, email and authentication.
@@ -133,7 +136,7 @@ With local Postgres running, a developer can request a code, read it in the term
     {"op": "add", "id": "…", "station": {"name": "…", "stream": {"url": "…"}}, "position": "a5", "added_at": "…"},
     {"op": "edit", "id": "…", "fields": {"name": {"from": "BBC Radio 1", "to": "Night Jazz"}}},
     {"op": "move", "id": "…", "from": "a5", "to": "a2V"},
-    {"op": "remove", "id": "…", "station": {"name": "…", "stream": {"url": "…"}}, "position": "a5"}
+    {"op": "remove", "id": "…"}
   ]
 }
 ```
@@ -144,18 +147,17 @@ With local Postgres running, a developer can request a code, read it in the term
   "full": false,
   "stations": [{"id": "…", "station": {}, "position": "a5", "added_at": "…"}],
   "removed": ["…"],
-  "conflicts": [{"id": "…", "field": "name", "account": "Jazz", "device": "Night Jazz"}],
   "refused": [{"index": 0, "id": "…", "op": "add", "reason": "library_full"}]
 }
 ```
 
-- `stations` and `removed` hold everything changed after `since`, including the device's own changes, and always the account's side of anything in `conflicts`. The device stores them, then remembers `version` as its next `since`.
-- `since: 0` returns the whole library with `full: true`. So does a `since` newer than the account's version, which can only happen if the database was restored from a backup. A device never deletes a station just because a full response lacks it.
-- A bad change is refused on its own, with a reason (`invalid` or `library_full`), so it cannot block the rest.
+- `stations` and `removed` hold everything changed after `since`, including the device's own changes, and always the account's side of every station in `changes`. That is how the device learns what became of its changes. It stores them, then remembers `version` as its next `since`. A station in `changes` that the account does not know is in `removed` as well.
+- `since: 0` returns the whole library with `full: true`. It leaves out what was once removed, as `removed` would delete the user's own stations from a device that is signing in. So does a `since` newer than the account's version, which can only happen if the database was restored from a backup. A device never deletes a station just because a full response lacks it.
+- A bad change is refused on its own, with a reason (`invalid` or `library_full`), so it cannot block the rest. A station that was refused is not reported as removed because of that, so the device keeps it.
 
 ### Station details
 
-Details that only make sense together are one field, so a conflict cannot split them:
+Details that only make sense together are one field, so two devices cannot each change half of it:
 
 | Field | Contains |
 |---|---|
@@ -167,30 +169,19 @@ Details that only make sense together are one field, so a conflict cannot split 
 
 ### Applying changes
 
-Every change says what it was based on. If the account no longer matches that, the change is left out and reported as a conflict.
+An `edit` or `move` says what it was based on. If the account no longer has that, another device was first and the change is left out. The answer has the account's side, which the device takes over.
 
 | Change | Station is in the library | Station was removed, or never seen |
 |---|---|---|
-| `add` | Keep the account's copy. Conflict for each detail that differs, and for a different position | Insert or restore it. If it was removed after `since`, so the device did not know, conflict on `removed` |
-| `edit`, per field | Apply if the account still has `from`. Do nothing if it already has `to`. Otherwise conflict | Conflict on `removed` |
-| `move` | The same, for the position | Conflict on `removed` |
-| `remove` | Mark it removed and blank its details if it still matches the `station` and `position` sent. Otherwise conflict on `removed` | Do nothing |
+| `add` | Keep the account's copy | Insert or restore it |
+| `edit`, per field | Apply if the account still has `from`, otherwise leave it out | Leave it out |
+| `move` | The same, for the position | Leave it out |
+| `remove` | Mark it removed and blank its details, whatever happened to it in the meantime | Do nothing |
 
-In a conflict on `removed`, `account` and `device` are true for the side that removed the station.
-
-The server does not store conflicts, and the user is never asked about them. The device settles each one itself: the last device to sync wins, per field, per position, and for edit against remove. The device stores the account's side in its copy and, if it had changed that thing too, sends its own again in the next batch:
-
-| Conflict | The device sends |
-|---|---|
-| A detail or the position | The `edit` or `move` again, with `from` set to the account's value |
-| `removed`, removed on the device | The `remove` again, with the account's current copy and position exactly as returned |
-| `removed`, removed on the account | An `add` with its own copy. Not the `edit` or `move`: on a removed station those always conflict again |
-
-The resend is based on the `version` from the conflict response, so it applies unless another device changed the same thing in between, which is a new conflict.
-
+- **What the user adds always counts:** a device sends an `add` only for a station that the user added there, never for an old copy of one that it knows from the account. So it is stored even if another device had the same station and removed it in the meantime.
 - **Same time:** a sync locks the user's row, so syncs for one user take turns.
 - **Versions:** a sync that changes something raises `users.sync_version` by one and stamps it on every row it changed. One that changes nothing does not.
-- **Repeats:** `batch` counts up from 1 in each session, and the session stores the last one applied. The device must resend an unanswered batch unchanged. The server writes nothing for a batch it has already applied, but works out its conflicts again, so a lost response loses nothing.
+- **Repeats:** `batch` counts up from 1 in each session, and the session stores the last one applied. The device must resend an unanswered batch unchanged. The server writes nothing for a batch it has already applied, but works out again what it refused, so a lost response loses nothing.
 
 ### Order
 
@@ -198,12 +189,11 @@ The resend is based on the `version` from the conflict response, so it applies u
 
 ### First sync on a device
 
-1. The device syncs with `since: 0` and no changes, and gets the account's library.
-2. If the account already has stations, the app asks once: add this device's stations, or replace them with the account's.
-3. **Add:** for stations both have, the account's details and position win, and the device sends nothing for them. The device sends an `add` for each station only it has, positioned after the account's last one. It leaves out stations in the response's `removed`: the account removed them, and the removal markers exist to stop an old device bringing stations back.
-4. **Replace:** the device takes the account's library and sends nothing.
+1. The device syncs with `since: 0` and no changes, and gets the account's library. `removed` is empty.
+2. It takes over the answer like any other, so for a station that both have, the account's details and position are used.
+3. It sends an `add` for each station that only it has, positioned after the account's last one.
 
-Nothing is deleted on the account.
+Both sides are joined without asking, and neither loses a station. If the account once removed a station that the device has, it comes back. The app forgets the account when signing out, so nobody can tell an old copy from a station added again on purpose, and losing one without warning would be worse than having to remove it twice. Sending the stations with `since: 0` gives the same result.
 
 ### Tables
 
@@ -218,7 +208,7 @@ Nothing is deleted on the account.
 - `added_at` from 1970 (sent by the app when it has no date) up to 2100, otherwise `invalid`. Postgres can store dates that JSON cannot hold, and one of those would break every later answer to the account.
 - Each account may sync 20 times a minute and 120 times an hour, with 4 at once, and be sent 30,000 stations, 150,000 songs and 600,000 IDs of removed ones a day, at least 10 times the largest library. Beyond that the answer is 429 `rate_limited` with `Retry-After`. The app sends at most about 6 a minute. The counts are kept in memory, so they cost no database writes; a restart clears them, and each copy of the server counts on its own.
 - An answer stays in memory until the device has read it, which a slow one can stretch to 2 minutes. So answers are written in pieces instead of being built a second time as JSON, and only 3 answers that take over 2 MB of memory may exist at once. The next one gets 429 with `Retry-After: 60`, and its changes are not applied, so the device sends the same batch again. 2,000 ordinary stations or about 3,000 songs fit in 2 MB, so only a first sync of a larger library needs one of the 3 places. With completely full accounts attacking, the server stayed at 227 MB. Before this, one account asking 20 times for a huge library crashed a server with 512 MB.
-- Removed rows hold only an ID, and stop an old device from bringing stations back. They are kept until the account has 10,000 rows; then each new station replaces the oldest removed one, or years of adding and removing would leave the account full for good. A device that has not synced since a removal that old keeps the station, but only a first sync or an edit on that device can bring it back to the account.
+- Removed rows hold only an ID, and tell devices that were offline to remove the station too. They are kept until the account has 10,000 rows; then each new station replaces the oldest removed one, or years of adding and removing would leave the account full for good. A device that has not synced since a removal that old is not told about it, and keeps the station until it sends a change to it.
 
 ### Code
 
@@ -237,9 +227,9 @@ Tests against a real Postgres cover every cell of the tables above, repeated bat
 ### For step 3 to handle
 
 - Store unsent changes, the batch number, the last version and positions, and stop changing station IDs.
-- **Signing out and back in (decided):** the app syncs only while signed in, and nothing done while signed out is ever sent. Signing out or deleting the account keeps the device's stations but forgets the account's copy, the sync state and any unsent changes, including an unanswered batch. Signing in again, even to the same account, is a first sync (see "First sync on a device"), so stations the account removed meanwhile are not added back. Changed after a test where stations deleted while signed out were sent as removals on the next sign-in.
+- **Signing out and back in (decided):** the app syncs only while signed in. Removing or changing a station while signed out is never sent, but stations added then are, as part of the library at the next sign-in. Signing out or deleting the account keeps the device's stations but forgets the account's copy, the sync state and any unsent changes, including an unanswered batch. Signing in again, even to the same account, is a first sync (see "First sync on a device"), which joins both libraries and deletes nothing. Changed after a test where stations deleted while signed out were sent as removals on the next sign-in.
 - **Expired session:** a session the server no longer accepts (expired, or signed out from another device or the admin pages) is not a sign-out. The app keeps its copy and unsent changes, and after signing in again resends an unanswered batch unchanged except for the new session's batch number.
-- **Signing in to a different account:** the app asks the same question as on a first sync, add or replace. It never mixes two people's libraries silently.
+- **Signing in to a different account:** this is a first sync like any other, so the stations on the device are added to that account.
 
 ## Findings from the app, for step 2
 
@@ -367,7 +357,7 @@ Server-rendered with `html/template` and one CSS file, both built into the binar
 | `/admin/stations/{id}` | The station, and each user who has it with their own name, stream and added time. Each view is recorded | |
 | `/admin/audit` | Admin actions, newest first, 50 per page | |
 
-The users and user pages show only station counts. Stations are on their own page, linked from the user's page, so that opening them is a deliberate step, and every view is recorded. Admins cannot change stations: that would only cause conflicts on the user's devices.
+The users and user pages show only station counts. Stations are on their own page, linked from the user's page, so that opening them is a deliberate step, and every view is recorded. Admins cannot change stations.
 
 ### Audit log
 
@@ -381,7 +371,7 @@ The users and user pages show only station counts. Stations are on their own pag
 
 ## Step 7: saved songs
 
-A song the user stars in the app is synced like a station, through the same request. It belongs to the station it was playing on, which need not be in the library, and removing a station leaves its songs.
+A song the user stars in the app is synced like a station, through the same request. It belongs to the station it was playing on, which need not be in the library. Removing a station from the account removes its songs too.
 
 ### Route
 
@@ -405,10 +395,13 @@ The answer gains `tracks`, a list of `{"id", "track", "starred_at"}` sorted newe
 | `edit_track` | Replace the title, and fill in an artist or cover it lacks. The station and raw title never change | Do nothing |
 | `unstar` | Mark it removed and blank its details | Do nothing |
 
-- **No conflicts:** a song is either saved or not, so the last device to say so is right and there is nothing to choose.
-- **Title:** the app cleans it up a few seconds after a song starts, which may be after it was starred, so it can change. The app looks up the artist and cover by itself too, and different devices can find different ones. Only filling in missing ones keeps devices from overwriting each other forever.
-- **What the account kept:** the answer always includes the account's side of every song in the batch, in `tracks` or `removed_tracks`, even if `since` says the device has it. That tells the device when its edit had no effect.
-- **First sync on a device:** as for stations, the app does not send a `star` for songs in the answer's `removed_tracks`.
+- **Title:** the app cleans it up a few seconds after a song starts, which may be after it was starred, so it can change. The last title to arrive counts, as an `edit_track` does not say what it was based on. The app looks up the artist and cover by itself too, and different devices can find different ones. Only filling in missing ones keeps devices from overwriting each other forever.
+- **What the account kept:** the answer always includes the account's side of every song in the batch, in `tracks` or `removed_tracks`, even if `since` says the device has it or the account does not know it. That tells the device when its change had no effect. As for stations, a refused song is not reported as removed because of that.
+- **First sync on a device:** as for stations, both sides are joined. `removed_tracks` is empty, and the device sends a `star` for the songs that only it has.
+- **Same title twice:** the app cannot hold two songs of a station with the same title, ignoring case and outer spaces, but a corrected title or two devices can make them the same. The server then keeps the song that had the title before the batch, or else the first in the batch, and removes the other. It looks at the result of the whole batch, in which two songs may have swapped titles.
+- **Removing a station:** when a `remove` is applied, the server removes all songs of that station in the same step, also those the device does not know about. They come back in `removed_tracks` like any other removed song, so the app need not send an `unstar` for them. A song from a station that is not removed in the same batch needs its own `unstar`, for example if the station was refused with `library_full`.
+- **Saved too late:** a `star` for a station that another device removed, from a device that did not know yet (the removal is newer than its `since`), is not saved, and its ID comes back in `removed_tracks`. Otherwise the song would be left without its station. This is not about a device that is signing in, or one that adds the station in the same batch before the `star`.
+- **Saved after removing:** a station can be played without being in the library, so a `star` that comes after the `remove`, in the same batch or later, is saved. A station that is added back starts without its old songs.
 
 ### Table
 
