@@ -453,6 +453,43 @@ func TestRefusals(t *testing.T) {
 	}
 }
 
+// JSON cannot hold every date Postgres can, so one bad date would break every
+// later answer to the account.
+func TestAddedAt(t *testing.T) {
+	phone, _ := twoDevices(t)
+	addedAt := func(date string) obj {
+		c := add(stationID(9), station("X"))
+		c["added_at"] = date
+		return c
+	}
+	bad := []any{
+		addedAt("0000-01-01T00:00:00+23:00"), addedAt("1969-12-31T23:59:59Z"),
+		addedAt("2100-01-01T00:00:00Z"), addedAt("9999-12-31T23:59:59-23:00"),
+	}
+	r := phone.sync(append(bad, addedAt("1970-01-01T00:00:00Z"))...) // the app sends this when it has no date
+	if len(r.Refused) != len(bad) {
+		t.Errorf("refused = %+v, want the first %d", r.Refused, len(bad))
+	}
+	if _, err := json.Marshal(r); err != nil {
+		t.Error(err)
+	}
+	if got := only(t, r); got.ID != stationID(9) {
+		t.Errorf("got %+v", got)
+	}
+}
+
+func TestStationSize(t *testing.T) {
+	s := station("Jazz")
+	s.Favicon = "https://radio.test/" + strings.Repeat("a", 15_000)
+	if !s.valid() {
+		t.Error("a long logo link was refused")
+	}
+	s.Favicon = "data:image/png;base64," + strings.Repeat("A", 20_000)
+	if s.valid() {
+		t.Error("a large image was accepted as a logo link")
+	}
+}
+
 func TestLibraryFull(t *testing.T) {
 	phone, _ := twoDevices(t)
 	fill := func(from, to int, removed bool) {

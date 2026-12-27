@@ -24,6 +24,7 @@ const (
 type api struct {
 	auth      *auth.Service
 	library   *library.Service
+	syncs     *syncLimits
 	log       *slog.Logger
 	proxyHops int
 	publicURL string
@@ -47,7 +48,7 @@ type Options struct {
 
 // New returns the API's handler.
 func New(o Options) http.Handler {
-	a := &api{auth: o.Auth, library: o.Library, log: o.Log, proxyHops: o.ProxyHops, publicURL: o.PublicURL}
+	a := &api{auth: o.Auth, library: o.Library, syncs: newSyncLimits(), log: o.Log, proxyHops: o.ProxyHops, publicURL: o.PublicURL}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", a.health)

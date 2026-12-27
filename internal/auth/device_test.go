@@ -121,11 +121,10 @@ func TestDeviceLoginApprovedInApp(t *testing.T) {
 func TestDeviceLoginApprovedOnWeb(t *testing.T) {
 	f := setup(t, 90)
 	start := f.startTV("TV")
-	web := IPSubject(home)
 
 	code := f.request("new@example.com")
 	// A wrong emailed code is refused, and still counts as an attempt.
-	if _, err := f.ApproveDeviceLoginWithCode(t.Context(), start.UserCode, "new@example.com", wrong(code), web); !errors.Is(err, ErrInvalidCode) {
+	if _, err := f.ApproveDeviceLoginWithCode(t.Context(), start.UserCode, "new@example.com", wrong(code), home); !errors.Is(err, ErrInvalidCode) {
 		t.Fatalf("wrong code error = %v", err)
 	}
 	if n := f.count(`SELECT attempts FROM otps WHERE email = 'new@example.com'`); n != 1 {
@@ -133,7 +132,7 @@ func TestDeviceLoginApprovedOnWeb(t *testing.T) {
 	}
 	f.wantPoll(start.DeviceCode, ErrAuthorizationPending)
 
-	user, err := f.ApproveDeviceLoginWithCode(t.Context(), start.UserCode, " New@Example.com ", code, web)
+	user, err := f.ApproveDeviceLoginWithCode(t.Context(), start.UserCode, " New@Example.com ", code, home)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +148,7 @@ func TestDeviceLoginApprovedOnWeb(t *testing.T) {
 		t.Errorf("TV signed in as %+v, want %+v", got, user)
 	}
 	// The emailed code is used up.
-	if _, err := f.ApproveDeviceLoginWithCode(t.Context(), f.startTV("TV 2").UserCode, "new@example.com", code, web); !errors.Is(err, ErrInvalidCode) {
+	if _, err := f.ApproveDeviceLoginWithCode(t.Context(), f.startTV("TV 2").UserCode, "new@example.com", code, home); !errors.Is(err, ErrInvalidCode) {
 		t.Errorf("reused code error = %v", err)
 	}
 }
@@ -164,7 +163,7 @@ func TestDeviceLoginDenied(t *testing.T) {
 	f.wantPoll(start.DeviceCode, ErrAccessDenied)
 	// A denied code cannot be approved afterwards.
 	code := f.request(alice)
-	if _, err := f.ApproveDeviceLoginWithCode(t.Context(), start.UserCode, alice, code, IPSubject(home)); !errors.Is(err, ErrInvalidUserCode) {
+	if _, err := f.ApproveDeviceLoginWithCode(t.Context(), start.UserCode, alice, code, home); !errors.Is(err, ErrInvalidUserCode) {
 		t.Errorf("approving a denied code: %v", err)
 	}
 	f.age(DeviceLoginLifetime)
@@ -257,8 +256,8 @@ func TestWrongUserCodeLimit(t *testing.T) {
 		t.Errorf("an hour later: %v", err)
 	}
 
-	// IPv6 guesses count per /64.
-	a, b := netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("2001:db8::2")
+	// IPv6 guesses count per /48.
+	a, b := netip.MustParseAddr("2001:db8:1::1"), netip.MustParseAddr("2001:db8:1:ffff::2")
 	if IPSubject(a) != IPSubject(b) {
 		t.Errorf("IPSubject(%s) = %s, IPSubject(%s) = %s", a, IPSubject(a), b, IPSubject(b))
 	}

@@ -35,7 +35,7 @@ func (m *Terminal) SendCode(_ context.Context, to, code string, _ time.Duration)
 func codeEmail(code string, validFor time.Duration) (subject, text string) {
 	return "Your Radio Cloud sign-in code", fmt.Sprintf("Your Radio Cloud sign-in code is:\n\n"+
 		"%s\n\n"+
-		"It expires in %d minutes. Only the newest code works. "+
+		"It expires in %d minutes. If you got more than one, use the newest. "+
 		"If you did not request this, ignore this email.\n",
 		code, int(validFor.Minutes()))
 }

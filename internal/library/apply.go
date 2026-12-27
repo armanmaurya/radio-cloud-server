@@ -103,7 +103,7 @@ func (a *applier) apply(index int, c change) {
 }
 
 func (a *applier) add(c change) (refusal string) {
-	if c.Station == nil || !c.Station.valid() || !validPosition(c.Position) || c.AddedAt.IsZero() {
+	if c.Station == nil || !c.Station.valid() || !validPosition(c.Position) || !validAddedAt(c.AddedAt) {
 		return ReasonInvalid
 	}
 	c.Station.Tags, c.Station.LanguageCodes = orEmpty(c.Station.Tags), orEmpty(c.Station.LanguageCodes)

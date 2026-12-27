@@ -265,14 +265,14 @@ func (s *Service) DenyDeviceLogin(ctx context.Context, userCode, subject string)
 // waiting for userCode, for the web page. The account is created if the email
 // is new, as when signing in on the app. No session is created for the browser.
 // It returns ErrInvalidUserCode or ErrInvalidCode for wrong codes.
-func (s *Service) ApproveDeviceLoginWithCode(ctx context.Context, userCode, email, code, subject string) (User, error) {
+func (s *Service) ApproveDeviceLoginWithCode(ctx context.Context, userCode, email, code string, ip netip.Addr) (User, error) {
 	email, err := normalizeEmail(email)
 	if err != nil {
 		return User{}, ErrInvalidCode
 	}
 	var user User
-	err = s.withPendingLogin(ctx, userCode, subject, func(tx pgx.Tx, id string) error {
-		used, err := s.useCode(ctx, tx, email, code)
+	err = s.withPendingLogin(ctx, userCode, IPSubject(ip), func(tx pgx.Tx, id string) error {
+		used, err := s.useCode(ctx, tx, email, code, ip)
 		if err != nil {
 			return err
 		}

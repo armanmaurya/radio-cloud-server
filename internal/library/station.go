@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 )
 
 const (
@@ -94,6 +95,15 @@ func (s *Station) valid() bool {
 	}
 	return size <= maxStationSize && s.Stream.Bitrate >= 0 &&
 		strings.TrimSpace(s.Name) != "" && strings.TrimSpace(s.Stream.URL) != ""
+}
+
+// The app sends 1970 for stations it has no date for.
+var earliestAdded, latestAdded = time.Unix(0, 0), time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
+
+// validAddedAt keeps out dates that Postgres can store but JSON cannot hold.
+// One of those would break every later answer to the account.
+func validAddedAt(t time.Time) bool {
+	return !t.Before(earliestAdded) && t.Before(latestAdded)
 }
 
 // Not ending in 0 guarantees there is always room for a position before it.

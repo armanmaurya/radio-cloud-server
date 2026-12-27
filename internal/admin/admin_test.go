@@ -28,6 +28,8 @@ const (
 	password    = "0123456789abcdef0123456789abcdef"
 )
 
+var home = netip.MustParseAddr("203.0.113.9")
+
 type outbox struct {
 	mu    sync.Mutex
 	codes map[string]string
@@ -171,7 +173,7 @@ func (f *fixture) appUser(email, device string) auth.User {
 	if err := f.auth.RequestCode(ctx, email, netip.MustParseAddr("203.0.113.9")); err != nil {
 		f.t.Fatal(err)
 	}
-	_, user, err := f.auth.Verify(ctx, email, f.mail.code(email), device)
+	_, user, err := f.auth.Verify(ctx, email, f.mail.code(email), device, home)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -297,11 +299,73 @@ func TestLoginDoesNotRevealAdmins(t *testing.T) {
 
 // A code for an admin's address can also be requested through the app, which
 // asks for no password.
+// Anyone can post to the sign-in page, so a huge form must not be read into
+// memory.
+func TestLargeFormIsNotRead(t *testing.T) {
+	f := setup(t, true)
+	for name, form := range map[string]struct{ contentType, start string }{
+		"plain":  {"application/x-www-form-urlencoded", "email="},
+		"upload": {"multipart/form-data; boundary=x", "--x\r\nContent-Disposition: form-data; name=\"f\"; filename=\"f\"\r\n\r\n"},
+	} {
+		for _, path := range []string{"/admin/login", "/admin/login/verify"} {
+			const size = 5 << 20
+			body := strings.NewReader(form.start + strings.Repeat("a", size))
+			r := httptest.NewRequest("POST", path, body)
+			r.Header.Set("Content-Type", form.contentType)
+			w := httptest.NewRecorder()
+			f.h.ServeHTTP(w, r)
+			if w.Code != http.StatusBadRequest {
+				t.Errorf("%s form to %s = %d, want 400", name, path, w.Code)
+			}
+			if read := size - body.Len(); read > 100<<10 {
+				t.Errorf("%s form to %s: %d KB were read", name, path, read>>10)
+			}
+		}
+	}
+}
+
+func TestRefusedSignInsAreLogged(t *testing.T) {
+	f := setup(t, true)
+	var logs strings.Builder
+	f.h.log = slog.New(slog.NewTextHandler(&logs, nil))
+	want := func(reason string) {
+		t.Helper()
+		got := logs.String()
+		logs.Reset()
+		if strings.Count(got, "\n") != 1 || !strings.Contains(got, `reason="`+reason+`"`) || !strings.Contains(got, "ip=198.51.100.4") {
+			t.Errorf("log = %q, want %q with the IP address", got, reason)
+		}
+		for _, private := range []string{boss, alice, password, "guess"} {
+			if strings.Contains(got, private) {
+				t.Errorf("the log contains %q: %s", private, got)
+			}
+		}
+	}
+
+	f.ask(alice, password)
+	want("not an admin")
+	f.ask(boss, "guess")
+	want("wrong password")
+	f.enter(boss, "guess", "000000")
+	want("no valid password step")
+	_, pass := f.ask(boss, password)
+	if logs.Len() > 0 {
+		t.Errorf("the right password was logged: %s", logs.String())
+	}
+	f.enter(boss, pass, "guess")
+	want("wrong code")
+	f.enter(alice, pass, "000000")
+	want("not an admin")
+	if res := f.enter(boss, pass, f.mail.code(boss)); res.StatusCode != http.StatusSeeOther || logs.Len() > 0 {
+		t.Errorf("signing in = %d, log %q", res.StatusCode, logs.String())
+	}
+}
+
 func TestCodeAloneIsNotEnough(t *testing.T) {
 	f := setup(t, true)
 	_, wrong := f.ask(boss, "wrong")
 	_, other := f.ask(alice, password)
-	if err := f.auth.RequestCode(t.Context(), boss, netip.MustParseAddr("203.0.113.9")); err != nil {
+	if err := f.auth.RequestAdminCode(t.Context(), boss, netip.MustParseAddr("203.0.113.9")); err != nil {
 		t.Fatal(err)
 	}
 	code := f.mail.code(boss)
@@ -318,12 +382,24 @@ func TestCodeAloneIsNotEnough(t *testing.T) {
 			t.Errorf("%s: got in with %d", name, res.StatusCode)
 		}
 	}
-	if n := f.count(`SELECT attempts FROM otps WHERE email = $1`, boss); n != 0 {
+	if n := f.count(`SELECT attempts FROM otps WHERE email = $1`, "admin:"+boss); n != 0 {
 		t.Errorf("%d attempts counted against the code", n)
 	}
 	if res := f.enter(boss, newPass(key, boss, soon), code); res.StatusCode != http.StatusSeeOther {
 		t.Errorf("a valid pass and code = %d", res.StatusCode)
 	}
+}
+
+func TestAdminCannotBeLockedOut(t *testing.T) {
+	f := setup(t, true)
+	attacker := netip.MustParseAddr("198.51.100.4") // even on the admin's own network
+	for i := range 25 {
+		_ = f.auth.RequestCode(t.Context(), boss, attacker)
+		_ = f.auth.RequestCode(t.Context(), strings.Repeat("x", i+1)+"@example.com", attacker)
+		_, _, _ = f.auth.Verify(t.Context(), boss, "guess", "Phone", attacker)
+		f.page("POST", "/admin/login/verify", url.Values{"email": {boss}, "code": {"guess"}}, 401)
+	}
+	f.signIn()
 }
 
 // Development may leave the password out.
@@ -360,7 +436,7 @@ func TestAppCodeOfNonAdminIsNotUsedUp(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.page("POST", "/admin/login/verify", url.Values{"email": {alice}, "code": {f.mail.code(alice)}}, 401)
-	if _, _, err := f.auth.Verify(t.Context(), alice, f.mail.code(alice), "Phone"); err != nil {
+	if _, _, err := f.auth.Verify(t.Context(), alice, f.mail.code(alice), "Phone", home); err != nil {
 		t.Errorf("the app code stopped working: %v", err)
 	}
 }

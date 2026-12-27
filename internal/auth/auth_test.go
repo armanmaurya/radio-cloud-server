@@ -73,10 +73,18 @@ func (f *fixture) request(email string) string {
 	return f.mail.codes[email]
 }
 
+func (f *fixture) requestAdmin(email string) string {
+	f.t.Helper()
+	if err := f.RequestAdminCode(f.t.Context(), email, home); err != nil {
+		f.t.Fatal(err)
+	}
+	return f.mail.codes[email]
+}
+
 func (f *fixture) signIn(email, device string) (string, User) {
 	f.t.Helper()
 	code := f.request(email)
-	token, user, err := f.Verify(f.t.Context(), email, code, device)
+	token, user, err := f.Verify(f.t.Context(), email, code, device, home)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -94,7 +102,7 @@ func (f *fixture) count(query string, args ...any) (n int) {
 
 func (f *fixture) wantVerify(email, code string, want error) {
 	f.t.Helper()
-	if _, _, err := f.Verify(f.t.Context(), email, code, "Phone"); !errors.Is(err, want) {
+	if _, _, err := f.Verify(f.t.Context(), email, code, "Phone", home); !errors.Is(err, want) {
 		f.t.Errorf("Verify error = %v, want %v", err, want)
 	}
 }
@@ -132,7 +140,7 @@ func TestSignIn(t *testing.T) {
 		t.Error("the account was created before the code was verified")
 	}
 
-	token, user, err := f.Verify(t.Context(), "ALICE@example.com", code, "Pixel 9")
+	token, user, err := f.Verify(t.Context(), "ALICE@example.com", code, "Pixel 9", home)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +216,7 @@ func TestParallelVerify(t *testing.T) {
 		var wg sync.WaitGroup
 		for range 20 {
 			wg.Go(func() {
-				_, _, err := f.Verify(t.Context(), alice, code, "Phone")
+				_, _, err := f.Verify(t.Context(), alice, code, "Phone", home)
 				if err == nil {
 					wins.Add(1)
 				} else if !errors.Is(err, ErrInvalidCode) {
@@ -251,13 +259,14 @@ func TestIPLimit(t *testing.T) {
 	ask := func(i int, ip string) error {
 		return f.RequestCode(t.Context(), fmt.Sprintf("u%d@example.com", i), netip.MustParseAddr(ip))
 	}
+	// Changing address inside one's own /48 does not get around the limit.
 	for i := range 20 {
-		if err := ask(i, fmt.Sprintf("2001:db8:0:1::%x", i+1)); err != nil {
+		if err := ask(i, fmt.Sprintf("2001:db8:1:%x::1", i)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	f.wantLimited(alice, netip.MustParseAddr("2001:db8:0:1:ffff::1"), time.Hour) // same /64
-	if err := ask(20, "2001:db8:0:2::1"); err != nil {
+	f.wantLimited(alice, netip.MustParseAddr("2001:db8:1:ffff::1"), time.Hour)
+	if err := ask(20, "2001:db8:2::1"); err != nil {
 		t.Errorf("another network was limited: %v", err)
 	}
 }
@@ -414,57 +423,188 @@ func TestDevCode(t *testing.T) {
 
 	// Off unless allowed.
 	f.request(alice)
-	if _, _, err := f.Verify(ctx, alice, "000000", "Phone"); !errors.Is(err, ErrInvalidCode) {
+	if _, _, err := f.Verify(ctx, alice, "000000", "Phone", home); !errors.Is(err, ErrInvalidCode) {
 		t.Fatalf("dev code without AllowDevCode: %v", err)
 	}
 
 	f.AllowDevCode("000000")
-	if _, _, err := f.Verify(ctx, bob, "000000", "Phone"); !errors.Is(err, ErrInvalidCode) {
+	if _, _, err := f.Verify(ctx, bob, "000000", "Phone", home); !errors.Is(err, ErrInvalidCode) {
 		t.Errorf("dev code with no code requested: %v", err)
 	}
-	if _, _, err := f.Verify(ctx, alice, "000000", "Phone"); err != nil {
+	if _, _, err := f.Verify(ctx, alice, "000000", "Phone", home); err != nil {
 		t.Errorf("dev code: %v", err)
 	}
-	if _, _, err := f.Verify(ctx, alice, "000000", "Phone"); !errors.Is(err, ErrInvalidCode) {
+	if _, _, err := f.Verify(ctx, alice, "000000", "Phone", home); !errors.Is(err, ErrInvalidCode) {
 		t.Errorf("dev code used twice: %v", err)
 	}
 
 	// The real code still works, and the attempt limit still applies.
 	f.pass(time.Minute)
-	if _, _, err := f.Verify(ctx, alice, f.request(alice), "Phone"); err != nil {
+	if _, _, err := f.Verify(ctx, alice, f.request(alice), "Phone", home); err != nil {
 		t.Errorf("real code with dev code allowed: %v", err)
 	}
 	f.pass(time.Minute)
 	f.request(alice)
 	for range maxAttempts {
-		f.Verify(ctx, alice, "999999", "Phone")
+		f.Verify(ctx, alice, "999999", "Phone", home)
 	}
-	if _, _, err := f.Verify(ctx, alice, "000000", "Phone"); !errors.Is(err, ErrInvalidCode) {
+	if _, _, err := f.Verify(ctx, alice, "000000", "Phone", home); !errors.Is(err, ErrInvalidCode) {
 		t.Errorf("dev code after too many wrong tries: %v", err)
 	}
 }
 
-func TestCheckCode(t *testing.T) {
+func TestCheckAdminCode(t *testing.T) {
 	f := setup(t, 100)
 	ctx := t.Context()
-	code := f.request(alice)
+	code := f.requestAdmin(alice)
 
-	if _, err := f.CheckCode(ctx, alice, "999999"); !errors.Is(err, ErrInvalidCode) {
+	if _, err := f.CheckAdminCode(ctx, alice, "999999"); !errors.Is(err, ErrInvalidCode) {
 		t.Errorf("wrong code: %v", err)
 	}
 	if n := f.count(`SELECT attempts FROM otps`); n != 1 {
 		t.Errorf("attempts = %d, want the wrong try counted", n)
 	}
-	email, err := f.CheckCode(ctx, " Alice@Example.com", code)
+	email, err := f.CheckAdminCode(ctx, " Alice@Example.com", code)
 	if err != nil || email != alice {
-		t.Errorf("CheckCode = %q, %v", email, err)
+		t.Errorf("CheckAdminCode = %q, %v", email, err)
 	}
-	if _, err := f.CheckCode(ctx, alice, code); !errors.Is(err, ErrInvalidCode) {
+	if _, err := f.CheckAdminCode(ctx, alice, code); !errors.Is(err, ErrInvalidCode) {
 		t.Errorf("code used twice: %v", err)
 	}
 	if n := f.count(`SELECT count(*) FROM users`) + f.count(`SELECT count(*) FROM sessions`); n != 0 {
-		t.Errorf("CheckCode created %d users or sessions", n)
+		t.Errorf("CheckAdminCode created %d users or sessions", n)
 	}
+}
+
+// Anyone who knows an address can request codes for it and guess at them. From
+// another network, none of that may keep the user from signing in.
+func TestOthersCannotBlockSignIn(t *testing.T) {
+	f := setup(t, 90)
+	away := netip.MustParseAddr("198.51.100.1")
+	code := f.request(alice)
+	for range 5 {
+		if err := f.RequestCode(t.Context(), alice, away); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 * maxAttempts {
+			if _, _, err := f.Verify(t.Context(), alice, "guess", "Phone", away); !errors.Is(err, ErrInvalidCode) {
+				t.Fatalf("a guess: %v", err)
+			}
+		}
+		f.pass(time.Minute)
+	}
+	f.wantLimited(alice, away, time.Hour)
+	f.wantVerify(alice, code, nil)
+	f.wantVerify(alice, f.request(alice), nil)
+}
+
+// A phone may change networks between requesting a code and entering it. Tries
+// from elsewhere are few, and separate from those of the code's own network.
+func TestCodeFromAnotherNetwork(t *testing.T) {
+	f := setup(t, 90)
+	away := netip.MustParseAddr("198.51.100.1")
+	from := func(ip netip.Addr, code string) error {
+		_, _, err := f.Verify(t.Context(), alice, code, "Phone", ip)
+		return err
+	}
+	if err := from(away, f.request(alice)); err != nil {
+		t.Errorf("after changing networks: %v", err)
+	}
+	f.pass(time.Minute)
+
+	code := f.request(alice)
+	var wg sync.WaitGroup
+	for i := range 20 {
+		wg.Go(func() { _ = from(netip.AddrFrom4([4]byte{198, 51, 100, byte(i)}), "guess") })
+	}
+	wg.Wait()
+	if n := f.count(`SELECT count(*) FROM device_code_misses`); n != awayAttempts {
+		t.Errorf("%d tries from elsewhere, want %d", n, awayAttempts)
+	}
+	if err := from(away, code); !errors.Is(err, ErrInvalidCode) {
+		t.Errorf("more tries from elsewhere: %v", err)
+	}
+	for range maxAttempts - 1 {
+		f.wantVerify(alice, wrong(code), ErrInvalidCode)
+	}
+	f.wantVerify(alice, code, nil)
+}
+
+// Many networks together must not get endless guesses at one address.
+func TestEmailDailyLimits(t *testing.T) {
+	f := setup(t, 1000)
+	network := func(i int) netip.Addr { return netip.AddrFrom4([4]byte{198, 51, 100, byte(i)}) }
+	for range 10 {
+		for i := range 6 {
+			if err := f.RequestCode(t.Context(), alice, network(i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.pass(15 * time.Minute)
+	}
+	f.wantLimited(alice, network(6), 22*time.Hour) // 60 over all networks
+	if err := f.RequestCode(t.Context(), bob, network(6)); err != nil {
+		t.Errorf("another address: %v", err)
+	}
+	if _, err := f.pool.Exec(t.Context(), `DELETE FROM otps WHERE request_ip = $1`, network(5)); err != nil {
+		t.Fatal(err)
+	}
+	f.wantLimited(alice, network(0), 22*time.Hour) // 10 from its own
+	if err := f.RequestCode(t.Context(), alice, network(6)); err != nil {
+		t.Errorf("another network: %v", err)
+	}
+}
+
+// Neither kind of code may stand in for the other.
+func TestAdminCodesAreSeparate(t *testing.T) {
+	f := setup(t, 90)
+	admin, app := f.requestAdmin(alice), f.request(alice)
+	if _, err := f.CheckAdminCode(t.Context(), alice, app); !errors.Is(err, ErrInvalidCode) {
+		t.Errorf("app code on the admin pages: %v", err)
+	}
+	f.wantVerify(alice, admin, ErrInvalidCode)
+	if _, err := f.CheckAdminCode(t.Context(), alice, admin); err != nil {
+		t.Errorf("admin code: %v", err)
+	}
+	f.wantVerify(alice, app, nil)
+
+	// Admin codes are stored under a name that the app cannot ask for.
+	for _, email := range []string{"admin:" + alice, "admin:" + alice + ";"} {
+		if err := f.RequestCode(t.Context(), email, home); !errors.Is(err, ErrInvalidEmail) {
+			t.Errorf("RequestCode(%q) error = %v", email, err)
+		}
+	}
+}
+
+// Anyone can request app codes for an admin's address and guess at them.
+func TestAppCodesDoNotBlockAdmins(t *testing.T) {
+	f := setup(t, 90)
+	code := f.requestAdmin(alice)
+	for range 5 {
+		app := f.request(alice)
+		for range maxAttempts {
+			f.wantVerify(alice, wrong(app), ErrInvalidCode)
+		}
+		f.pass(time.Minute)
+	}
+	f.wantLimited(alice, home, time.Hour)
+	if _, err := f.CheckAdminCode(t.Context(), alice, code); err != nil {
+		t.Errorf("the admin code stopped working: %v", err)
+	}
+	f.requestAdmin(alice)
+	if err := f.RequestAdminCode(t.Context(), alice, home); !errors.As(err, new(*RateLimitError)) {
+		t.Errorf("a second admin code within a minute: %v", err)
+	}
+}
+
+func TestAdminCodesSkipSharedLimits(t *testing.T) {
+	f := setup(t, 20)
+	for i := range 20 {
+		f.request(fmt.Sprintf("u%d@example.com", i))
+	}
+	f.wantLimited(bob, home, 24*time.Hour)                                // the address and the day's emails
+	f.wantLimited(bob, netip.MustParseAddr("198.51.100.1"), 24*time.Hour) // only the day's emails
+	f.requestAdmin(alice)
 }
 
 func TestDeleteAccountWith(t *testing.T) {

@@ -132,7 +132,7 @@ func (h *Handler) approve(w http.ResponseWriter, r *http.Request) {
 	code := strings.TrimSpace(r.PostFormValue("code"))
 	email := strings.TrimSpace(r.PostFormValue("email"))
 	user, err := h.auth.ApproveDeviceLoginWithCode(r.Context(), code, email,
-		strings.TrimSpace(r.PostFormValue("otp")), auth.IPSubject(h.clientIP(r)))
+		strings.TrimSpace(r.PostFormValue("otp")), h.clientIP(r))
 	if errors.Is(err, auth.ErrInvalidCode) {
 		// Still waiting, so look it up again to show the TV's name.
 		d, ok := h.find(w, r, code)

@@ -28,7 +28,10 @@ import (
 	"github.com/armanmaurya/InternetRadio-cloud/internal/auth"
 )
 
-const cookieName = "admin_session"
+const (
+	cookieName = "admin_session"
+	maxForm    = 16 << 10
+)
 
 //go:embed templates static
 var files embed.FS
@@ -113,6 +116,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.showError(w, r, "", http.StatusForbidden, "This form was sent from another site.")
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxForm)
 	}
 	h.mux.ServeHTTP(w, r)
 }
@@ -208,7 +212,7 @@ func (h *Handler) renderCode(w http.ResponseWriter, status int, email, pass, pro
 // requestCode sends a code only to admins who gave the password, but answers
 // the same for anyone so that the page does not reveal who is an admin or
 // whether the password was right. That includes when a limit is reached or
-// sending fails, which are only logged.
+// sending fails. All of these are only logged.
 func (h *Handler) requestCode(w http.ResponseWriter, r *http.Request) {
 	email, err := auth.NormalizeEmail(r.PostFormValue("email"))
 	if err != nil {
@@ -216,9 +220,14 @@ func (h *Handler) requestCode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := []byte(rand.Text()) // makes a pass that will not be accepted
-	if h.isAdmin(email) && h.rightPassword(r.PostFormValue("password")) {
+	switch {
+	case !h.isAdmin(email):
+		h.logRefused(r, "not an admin")
+	case !h.rightPassword(r.PostFormValue("password")):
+		h.logRefused(r, "wrong password")
+	default:
 		key = []byte(h.password)
-		err := h.auth.RequestCode(r.Context(), email, h.clientIP(r))
+		err := h.auth.RequestAdminCode(r.Context(), email, h.clientIP(r))
 		var limited *auth.RateLimitError
 		if errors.As(err, &limited) {
 			h.log.Warn("admin code not sent: limit reached", "retry_after", limited.RetryAfter.Round(time.Second))
@@ -227,6 +236,13 @@ func (h *Handler) requestCode(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	h.renderCode(w, http.StatusOK, email, newPass(key, email, time.Now().Add(passLifetime)), "")
+}
+
+// logRefused records a failed sign-in, so that an attack can be noticed. It
+// leaves out what was typed. Failures are not in the audit log, as anyone could
+// fill the database with them.
+func (h *Handler) logRefused(r *http.Request, reason string) {
+	h.log.Warn("admin sign-in refused", "reason", reason, "ip", h.clientIP(r))
 }
 
 // rightPassword compares hashes, so that timing does not reveal the length.
@@ -239,8 +255,7 @@ func (h *Handler) rightPassword(given string) bool {
 const passLifetime = 10 * time.Minute
 
 // newPass returns proof, for the code form, that the password was given for
-// email. Without it a code requested through the app would get an admin in with
-// no password.
+// email.
 func newPass(key []byte, email string, expires time.Time) string {
 	until := strconv.FormatInt(expires.Unix(), 10)
 	m := hmac.New(sha256.New, key)
@@ -264,14 +279,20 @@ func (h *Handler) verify(w http.ResponseWriter, r *http.Request) {
 	}
 	pass := r.PostFormValue("pass")
 	const wrong = "That did not work. The code may be wrong or expired, or the email or password was wrong."
-	// Checked first, so a code requested in the app is not used up here, and
-	// guesses without the password do not count against a real code.
+	// Checked first, so guesses without the password do not count against a
+	// real code.
 	if !h.isAdmin(email) || !h.validPass(pass, email) {
+		reason := "no valid password step"
+		if !h.isAdmin(email) {
+			reason = "not an admin"
+		}
+		h.logRefused(r, reason)
 		h.renderCode(w, http.StatusUnauthorized, email, pass, wrong)
 		return
 	}
-	if _, err := h.auth.CheckCode(r.Context(), email, strings.TrimSpace(r.PostFormValue("code"))); err != nil {
+	if _, err := h.auth.CheckAdminCode(r.Context(), email, strings.TrimSpace(r.PostFormValue("code"))); err != nil {
 		if errors.Is(err, auth.ErrInvalidCode) {
+			h.logRefused(r, "wrong code")
 			h.renderCode(w, http.StatusUnauthorized, email, pass, wrong)
 		} else {
 			h.fail(w, r, err)

@@ -77,12 +77,13 @@ Wrong, expired and used codes all return the same 401 `invalid_code`. Hitting a 
 ### Rules
 
 - Email addresses are trimmed and lowercased, and nothing else is rewritten.
-- Codes come from `crypto/rand`, last 10 minutes, work once and die after 5 wrong tries. A new code cancels the previous one.
+- Codes come from `crypto/rand`, last 10 minutes, work once and die after 5 wrong tries. A new code cancels the previous one requested from the same network.
+- Anyone who knows an address can request codes for it and guess at them, and that must not keep the user from signing in. So requests, cancelling and tries count for each network (an IPv4 address or IPv6 /48) on its own. Phones change networks, so a code can also be entered from another one, but all others together get only 3 tries, which are counted apart. Someone on the user's own network can still get in the way.
 - Codes are stored as HMAC-SHA256 of email and code, keyed with `OTP_SECRET`. A plain hash of 6 digits is trivial to reverse. Compare in constant time.
 - Checking a code, counting the attempt and consuming the code must be atomic, so parallel requests cannot bypass the limit or reuse a code.
 - Session tokens are 32 random bytes. Only their SHA-256 hash is stored. They are not JWTs, so signing out works at once.
 - Sessions expire after 180 days without use. Using one moves its expiry forward, written at most once a day per session.
-- Code requests are limited to one per minute and 5 per hour per email, and 20 per hour and 30 per 24 hours per IP. A server-wide cap per UTC day (`EMAIL_DAILY_LIMIT`, default 90 for Resend and 290 for Brevo, just under their free plans) protects the provider's quota. Brevo does not say when its day starts, so near the cap a little more may be sent in one of Brevo's days. IPv6 addresses are limited and stored by their /64 network, as one user usually controls a whole /64.
+- Code requests are limited to one per minute, 5 per hour and 10 per 24 hours per email from one network, 60 per 24 hours per email from all networks together, and 20 per hour and 30 per 24 hours per IP. That leaves at most 480 guesses a day at one address (60 codes, 8 tries each), and 50 from a single network. Someone with at least 6 networks can use up the 60 and block new codes for that address for up to a day; without that limit they could guess endlessly. A server-wide cap per UTC day (`EMAIL_DAILY_LIMIT`, default 90 for Resend and 290 for Brevo, just under their free plans) protects the provider's quota. Brevo does not say when its day starts, so near the cap a little more may be sent in one of Brevo's days. IPv6 addresses are limited and stored by their /48 network, as one person can easily get a whole /48 and switch between its 65,536 /64 networks.
 - Trust `X-Forwarded-For` only as far as `TRUSTED_PROXY_HOPS` says (default 0, ignore it). With n proxies, the client is the n-th entry from the end.
 - Never log codes, tokens or full email addresses, except for the development mailer below.
 - **Fixed development code:** if `DEV_SIGNIN_CODE` is set (6 digits), it is accepted as well as the real code. A code must still have been requested, and expiry and the attempt limit still apply. The server refuses to start with it unless `APP_ENV=development` and `HTTP_ADDR` listens only on loopback (`127.0.0.1`, `[::1]` or `localhost`), so a hosted server cannot accept it. The Android emulator reaches the host's loopback at `10.0.2.2`.
@@ -92,7 +93,7 @@ Wrong, expired and used codes all return the same 401 `invalid_code`. Hitting a 
 A small `Mailer` interface with three versions: Resend's HTTP API, Brevo's transactional email API, and one that prints the code to the terminal. `EMAIL_PROVIDER` (`resend` or `brevo`) picks the provider, with `RESEND_API_KEY` or `BREVO_API_KEY`, so switching is config only.
 The terminal version is always used when `APP_ENV=development`, even if a key is set, and never otherwise. In any other environment, a missing or placeholder key for the chosen provider, or sender, stops the server at startup.
 Both providers need the sender's domain verified to email arbitrary users. Errors are logged with the provider's error code only, as their messages can contain the recipient. A Brevo key with "Authorized IPs" on refuses unlisted servers with a 401, and the log says so.
-The email is plain: "Your Radio Cloud sign-in code is:", the code on its own line, then "It expires in 10 minutes. Only the newest code works. If you did not request this, ignore this email." The subject leaves the code out. Brevo also gets the same as simple HTML, with the code large.
+The email is plain: "Your Radio Cloud sign-in code is:", the code on its own line, then "It expires in 10 minutes. If you got more than one, use the newest. If you did not request this, ignore this email." The subject leaves the code out. Brevo also gets the same as simple HTML, with the code large.
 
 ### Code
 
@@ -212,7 +213,9 @@ Nothing is deleted on the account.
 ### Limits
 
 - 2,000 stations per user, and 10,000 rows including removed ones.
-- Each station up to 16 KB, with a name and stream URL required.
+- Each station up to 16 KB of text, with a name and stream URL required. The largest of 18,634 real stations measured on Radio Browser needed 1.8 KB, so this leaves plenty of room. A larger picture pasted in as a `data:` logo link is refused as `invalid`. Links are not checked further, as about 1% of real stations have a broken logo value such as `null`.
+- `added_at` from 1970 (sent by the app when it has no date) up to 2100, otherwise `invalid`. Postgres can store dates that JSON cannot hold, and one of those would break every later answer to the account.
+- Each account may sync 20 times a minute and 120 times an hour, and be sent 30,000 stations a day (15 times the largest library). Beyond that the answer is 429 `rate_limited` with `Retry-After`. The app sends at most about 6 a minute. The counts are kept in memory, so they cost no database writes; a restart clears them, and each copy of the server counts on its own.
 - Removed rows are kept for as long as the account exists. They hold only an ID, and deleting them would let an old device bring stations back.
 
 ### Code
@@ -306,7 +309,7 @@ To the phone, an unknown, expired, used or denied user code is always 404 `inval
 ### Tables
 
 - `device_logins`: `id` uuid, `device_code_hash` unique, `user_code` unique, `device_name`, `request_ip`, `created_at`, `expires_at`, `last_polled_at`, `user_id` (cascade on delete, set on approval), `approved_at`, `denied_at`, `claimed_at`. Rows over a day old are deleted with the other cleanup.
-- `device_code_misses`: `subject` (`ip:<address>` for the web page, `session:<id>` for the app), `created_at`. One row per wrong user code, for the limit. Rows over an hour old are deleted with the other cleanup.
+- `device_code_misses`: `subject` (`ip:<address>` for the web page, `session:<id>` for the app, and `otp:<id>` for wrong tries at an emailed code from another network), `created_at`. One row per wrong user code, for the limit. Rows over an hour old are deleted with the other cleanup.
 
 ### Code
 
@@ -339,13 +342,15 @@ A few HTML pages built into the server, for looking after accounts once it is ho
 
 ### Signing in
 
-- `/admin/login` takes an email and the admin password, and sends a code through the same rules and limits as the app. The password is needed because a 6-digit code alone can be guessed by someone patient, and so that access to an admin's inbox is not enough.
+- `/admin/login` takes an email and the admin password, and sends a code by the same rules as the app. The password is needed because a 6-digit code alone can be guessed by someone patient, and so that access to an admin's inbox is not enough.
 - `ADMIN_PASSWORD` is one password for all admins, at least 32 characters. The server refuses to start without it when there are admins, except in development, where it may be left out.
-- If the address is not an admin, the password is wrong, a limit is reached or sending fails, the page looks the same and no code is sent, so it does not reveal who is an admin. The last two are logged. Only an admin with the right password causes an email, so response time reveals nothing useful either.
-- The code form carries a signed proof that the password was given for that address, valid for 10 minutes. Without it a code requested through the app, which asks for no password, would be enough. Guesses without the proof do not count against a code.
+- If the address is not an admin, the password is wrong, a limit is reached or sending fails, the page looks the same and no code is sent, so it does not reveal who is an admin. All of these are logged, and so is a wrong code, with the reason and for refused sign-ins the IP address, but never the email, password or code. They are not in the audit log, as anyone could fill the database with them. Only an admin with the right password causes an email, so response time reveals nothing useful either.
+- Admin codes are separate from the app's, and neither works in place of the other. Anyone can request app codes for an admin's address and guess at them, and that must not keep the admin out. In `otps` they are stored with `admin:` before the address, which no valid address starts with. Only the limits per email apply to them (one per minute, 5 per hour), not those per IP or the daily cap, which others can use up. The daily caps stay 10 under the providers' limits, which leaves room for them.
+- The code form carries a signed proof that the password was given for that address, valid for 10 minutes. Guesses without it do not count against a code, so only someone with the password can use up its tries.
 - The code is checked like the app's (including the development code), but creates no user and no app session.
 - An admin session is a random token in a cookie, `HttpOnly`, `SameSite=Strict`, path `/admin`, and `Secure` everywhere except development (browsers drop `Secure` cookies over plain HTTP from any address but `localhost`). Only its hash is stored, in `admin_sessions`. It lasts 12 hours and is not extended.
 - Every form that changes something carries a token derived from the session token, and the server checks it.
+- Forms may be up to 16 KB. Anyone can post to the sign-in page, and without a limit a few large uploads used up the server's memory.
 
 ### Pages
 

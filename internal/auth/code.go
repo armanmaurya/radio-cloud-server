@@ -11,6 +11,8 @@ import (
 	"log/slog"
 	"math/big"
 	"net/netip"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -18,17 +20,34 @@ import (
 
 const (
 	codeLifetime = 10 * time.Minute
-	maxAttempts  = 5
+	maxAttempts  = 5 // for each code, from the network that requested it
+	awayAttempts = 3 // for each code, from all other networks together
 
 	// requestLock is the Postgres advisory lock that makes code requests take
 	// turns, so parallel ones cannot slip past the limits.
 	requestLock = 7_201_001
+
+	// adminCodes goes before the address of codes for the admin pages, where
+	// codes are stored. No valid address starts with it, so codes requested in
+	// the app, which anyone can do for any address, never touch an admin's.
+	adminCodes = "admin:"
 )
 
-// RequestCode emails a new sign-in code and cancels the previous one. It does
-// the same thing whether or not the account exists. It returns a
+// RequestCode emails a new sign-in code and cancels the previous one requested
+// from the same network. It does the same thing whether or not the account exists. It returns a
 // *RateLimitError if too many codes were requested.
 func (s *Service) RequestCode(ctx context.Context, email string, ip netip.Addr) error {
+	return s.requestCode(ctx, "", email, ip)
+}
+
+// RequestAdminCode is RequestCode for the admin pages, which have to ask for
+// the admin password first. The code only works there. Only the limits per email
+// apply, and only to other admin codes, so nobody else can use them up.
+func (s *Service) RequestAdminCode(ctx context.Context, email string, ip netip.Addr) error {
+	return s.requestCode(ctx, adminCodes, email, ip)
+}
+
+func (s *Service) requestCode(ctx context.Context, prefix, email string, ip netip.Addr) error {
 	email, err := normalizeEmail(email)
 	if err != nil {
 		return err
@@ -39,7 +58,7 @@ func (s *Service) RequestCode(ctx context.Context, email string, ip netip.Addr) 
 	}
 	code := fmt.Sprintf("%06d", n)
 
-	if err := s.storeCode(ctx, email, code, limitedIP(ip)); err != nil {
+	if err := s.storeCode(ctx, prefix+email, code, limitedIP(ip)); err != nil {
 		return err
 	}
 	// If sending fails the code still counts towards the limits, so a broken
@@ -55,7 +74,9 @@ func (s *Service) RequestCode(ctx context.Context, email string, ip netip.Addr) 
 	return nil
 }
 
-func (s *Service) storeCode(ctx context.Context, email, code string, ip netip.Addr) error {
+// storeCode saves a code for its owner: an address, for admin codes after
+// adminCodes.
+func (s *Service) storeCode(ctx context.Context, owner, code string, ip netip.Addr) error {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("store code: %w", err)
@@ -65,7 +86,7 @@ func (s *Service) storeCode(ctx context.Context, email, code string, ip netip.Ad
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, requestLock); err != nil {
 		return fmt.Errorf("lock code requests: %w", err)
 	}
-	wait, err := s.limitWait(ctx, tx, email, ip)
+	wait, err := s.limitWait(ctx, tx, owner, ip)
 	if err != nil {
 		return fmt.Errorf("check code limits: %w", err)
 	}
@@ -73,13 +94,14 @@ func (s *Service) storeCode(ctx context.Context, email, code string, ip netip.Ad
 		return &RateLimitError{RetryAfter: wait}
 	}
 
+	// Only the network's own code, or anyone could keep cancelling a user's.
 	if _, err := tx.Exec(ctx, `UPDATE otps SET consumed_at = now()
-		WHERE email = $1 AND consumed_at IS NULL`, email); err != nil {
+		WHERE email = $1 AND consumed_at IS NULL AND (request_ip = $2 OR $3)`, owner, ip, isAdmin(owner)); err != nil {
 		return fmt.Errorf("cancel previous code: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO otps (email, code_hash, request_ip, expires_at)
 		VALUES ($1, $2, $3, now() + $4::interval)`,
-		email, s.hashCode(email, code), ip, codeLifetime); err != nil {
+		owner, s.hashCode(owner, code), ip, codeLifetime); err != nil {
 		return fmt.Errorf("store code: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -90,7 +112,7 @@ func (s *Service) storeCode(ctx context.Context, email, code string, ip netip.Ad
 
 // limitWait returns how long to wait before another code may be requested, or
 // zero if one may be sent now.
-func (s *Service) limitWait(ctx context.Context, tx pgx.Tx, email string, ip netip.Addr) (time.Duration, error) {
+func (s *Service) limitWait(ctx context.Context, tx pgx.Tx, owner string, ip netip.Addr) (time.Duration, error) {
 	var longest time.Duration
 	check := func(query string, args ...any) error {
 		var seconds float64
@@ -105,24 +127,43 @@ func (s *Service) limitWait(ctx context.Context, tx pgx.Tx, email string, ip net
 		return nil
 	}
 
-	for _, l := range []struct {
-		column string
-		value  any
+	type limit struct {
+		where  string
+		args   []any
 		count  int
 		window time.Duration
-	}{
-		{"email", email, 1, time.Minute},
-		{"email", email, 5, time.Hour},
-		{"request_ip", ip, 20, time.Hour},
-		{"request_ip", ip, 30, 24 * time.Hour},
-	} {
+	}
+	var limits []limit
+	if isAdmin(owner) {
+		limits = []limit{
+			{`email = $3`, []any{owner}, 1, time.Minute},
+			{`email = $3`, []any{owner}, 5, time.Hour},
+		}
+	} else {
+		// Counted for each network, so that nobody can use up a user's codes from
+		// elsewhere. The limit over all networks is high, but still keeps guessing
+		// from many of them in check.
+		here := []any{owner, ip}
+		limits = []limit{
+			{`email = $3 AND request_ip = $4`, here, 1, time.Minute},
+			{`email = $3 AND request_ip = $4`, here, 5, time.Hour},
+			{`email = $3 AND request_ip = $4`, here, 10, 24 * time.Hour},
+			{`email = $3`, []any{owner}, 60, 24 * time.Hour},
+			{`request_ip = $3`, []any{ip}, 20, time.Hour},
+			{`request_ip = $3`, []any{ip}, 30, 24 * time.Hour},
+		}
+	}
+	for _, l := range limits {
 		// The count-th newest code leaving the window frees up a place.
-		err := check(`SELECT extract(epoch FROM created_at + $2::interval - now())::float8
-			FROM otps WHERE `+l.column+` = $1 AND created_at > now() - $2::interval
-			ORDER BY created_at DESC OFFSET $3 LIMIT 1`, l.value, l.window, l.count-1)
+		err := check(`SELECT extract(epoch FROM created_at + $1::interval - now())::float8
+			FROM otps WHERE `+l.where+` AND created_at > now() - $1::interval
+			ORDER BY created_at DESC OFFSET $2 LIMIT 1`, append([]any{l.window, l.count - 1}, l.args...)...)
 		if err != nil {
 			return 0, err
 		}
+	}
+	if isAdmin(owner) {
+		return longest, nil
 	}
 
 	// Resend counts its daily quota from midnight UTC, so this does too.
@@ -136,7 +177,7 @@ func (s *Service) limitWait(ctx context.Context, tx pgx.Tx, email string, ip net
 // Verify exchanges a code for a new session, creating the account if the email
 // is new. It returns the session's token, which is not stored and cannot be
 // recovered later.
-func (s *Service) Verify(ctx context.Context, email, code, deviceName string) (token string, user User, err error) {
+func (s *Service) Verify(ctx context.Context, email, code, deviceName string, ip netip.Addr) (token string, user User, err error) {
 	email, err = normalizeEmail(email)
 	if err != nil {
 		return "", User{}, ErrInvalidCode
@@ -147,7 +188,7 @@ func (s *Service) Verify(ctx context.Context, email, code, deviceName string) (t
 	}
 	defer tx.Rollback(ctx)
 
-	used, err := s.useCode(ctx, tx, email, code)
+	used, err := s.useCode(ctx, tx, email, code, ip)
 	if err != nil {
 		return "", User{}, err
 	}
@@ -175,9 +216,9 @@ func (s *Service) Verify(ctx context.Context, email, code, deviceName string) (t
 	return token, user, nil
 }
 
-// CheckCode uses up a code without signing in to the app, for the admin pages.
-// It returns the address in standard form, or ErrInvalidCode.
-func (s *Service) CheckCode(ctx context.Context, email, code string) (string, error) {
+// CheckAdminCode uses up a code from RequestAdminCode, without signing in to the
+// app. It returns the address in standard form, or ErrInvalidCode.
+func (s *Service) CheckAdminCode(ctx context.Context, email, code string) (string, error) {
 	email, err := normalizeEmail(email)
 	if err != nil {
 		return "", ErrInvalidCode
@@ -187,7 +228,7 @@ func (s *Service) CheckCode(ctx context.Context, email, code string) (string, er
 		return "", fmt.Errorf("check code: %w", err)
 	}
 	defer tx.Rollback(ctx)
-	used, err := s.useCode(ctx, tx, email, code)
+	used, err := s.useCode(ctx, tx, adminCodes+email, code, netip.Addr{})
 	if err != nil {
 		return "", err
 	}
@@ -200,48 +241,90 @@ func (s *Service) CheckCode(ctx context.Context, email, code string) (string, er
 	return email, nil
 }
 
-// useCode consumes the email's current code if code matches it, and otherwise
+// useCode consumes the live code of the owner that matches code, and otherwise
 // counts a wrong attempt. Either way the caller must commit tx.
-func (s *Service) useCode(ctx context.Context, tx pgx.Tx, email, code string) (bool, error) {
-	// The row lock makes parallel attempts at the same code take turns.
-	var id string
-	var want []byte
-	err := tx.QueryRow(ctx, `SELECT id::text, code_hash FROM otps
-		WHERE email = $1 AND consumed_at IS NULL AND expires_at > now() AND attempts < $2
-		ORDER BY created_at DESC LIMIT 1 FOR UPDATE`, email, maxAttempts).Scan(&id, &want)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
+//
+// Each network that requested a code has its own live one. A code can be entered
+// from another network, as phones change networks, but those tries are counted
+// apart, so that they cannot use up the tries of the user it was sent to.
+func (s *Service) useCode(ctx context.Context, tx pgx.Tx, owner, code string, ip netip.Addr) (bool, error) {
+	type liveCode struct {
+		ID       string
+		Hash     []byte
+		IP       netip.Addr
+		Attempts int
 	}
+	// The row locks make parallel attempts at the same code take turns. Locking
+	// in one order keeps attempts from waiting for each other.
+	rows, err := tx.Query(ctx, `SELECT id::text, code_hash, request_ip, attempts FROM otps
+		WHERE email = $1 AND consumed_at IS NULL AND expires_at > now() ORDER BY id FOR UPDATE`, owner)
+	if err != nil {
+		return false, fmt.Errorf("find code: %w", err)
+	}
+	live, err := pgx.CollectRows(rows, pgx.RowToStructByPos[liveCode])
 	if err != nil {
 		return false, fmt.Errorf("find code: %w", err)
 	}
 
-	devMatch := s.devCode != "" && subtle.ConstantTimeCompare([]byte(code), []byte(s.devCode)) == 1
-	if !devMatch && !hmac.Equal(want, s.hashCode(email, code)) {
-		if _, err := tx.Exec(ctx, `UPDATE otps SET attempts = attempts + 1 WHERE id = $1`, id); err != nil {
-			return false, fmt.Errorf("count attempt: %w", err)
+	var own, away []string // the codes this attempt counts against
+	for _, c := range live {
+		if !isAdmin(owner) && c.IP != limitedIP(ip) {
+			away = append(away, awaySubject(c.ID))
+		} else if c.Attempts < maxAttempts {
+			own = append(own, c.ID)
 		}
-		return false, nil
 	}
-	if _, err := tx.Exec(ctx, `UPDATE otps SET consumed_at = now() WHERE id = $1`, id); err != nil {
-		return false, fmt.Errorf("use code: %w", err)
+	// Read after locking, so that parallel attempts are seen.
+	rows, err = tx.Query(ctx, `SELECT subject FROM unnest($1::text[]) AS subject
+		WHERE (SELECT count(*) FROM device_code_misses m WHERE m.subject = subject.subject) < $2`, away, awayAttempts)
+	if err != nil {
+		return false, fmt.Errorf("count attempts: %w", err)
 	}
-	return true, nil
+	if away, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
+		return false, fmt.Errorf("count attempts: %w", err)
+	}
+
+	devMatch := s.devCode != "" && subtle.ConstantTimeCompare([]byte(code), []byte(s.devCode)) == 1
+	given := s.hashCode(owner, code)
+	for _, c := range live {
+		open := slices.Contains(own, c.ID) || slices.Contains(away, awaySubject(c.ID))
+		if !open || !devMatch && !hmac.Equal(c.Hash, given) {
+			continue
+		}
+		if _, err := tx.Exec(ctx, `UPDATE otps SET consumed_at = now() WHERE id = $1`, c.ID); err != nil {
+			return false, fmt.Errorf("use code: %w", err)
+		}
+		return true, nil
+	}
+	if _, err := tx.Exec(ctx, `UPDATE otps SET attempts = attempts + 1 WHERE id = ANY($1::text[]::uuid[])`, own); err != nil {
+		return false, fmt.Errorf("count attempt: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO device_code_misses (subject) SELECT unnest($1::text[])`, away); err != nil {
+		return false, fmt.Errorf("count attempt: %w", err)
+	}
+	return false, nil
 }
 
+// awaySubject is what attempts at a code from other networks are counted
+// against, in device_code_misses.
+func awaySubject(codeID string) string { return "otp:" + codeID }
+
+func isAdmin(owner string) bool { return strings.HasPrefix(owner, adminCodes) }
+
 // hashCode is keyed because a plain hash of 6 digits is trivial to reverse.
-func (s *Service) hashCode(email, code string) []byte {
+func (s *Service) hashCode(owner, code string) []byte {
 	h := hmac.New(sha256.New, s.secret)
-	h.Write([]byte(email + "\x00" + code))
+	h.Write([]byte(owner + "\x00" + code))
 	return h.Sum(nil)
 }
 
 // limitedIP returns the address that limits apply to. IPv6 is reduced to its
-// /64 network, because one user usually controls a whole /64.
+// /48 network, because one person can easily get a whole /48, which holds
+// 65,536 of the /64 networks a home usually has.
 func limitedIP(ip netip.Addr) netip.Addr {
 	ip = ip.Unmap().WithZone("")
 	if ip.Is6() {
-		return netip.PrefixFrom(ip, 64).Masked().Addr()
+		return netip.PrefixFrom(ip, 48).Masked().Addr()
 	}
 	return ip
 }

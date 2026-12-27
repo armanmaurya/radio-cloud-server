@@ -52,7 +52,7 @@ func (a *api) verify(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, maxBody, &in) {
 		return
 	}
-	token, user, err := a.auth.Verify(r.Context(), in.Email, in.Code, in.DeviceName)
+	token, user, err := a.auth.Verify(r.Context(), in.Email, in.Code, in.DeviceName, clientIP(r, a.proxyHops))
 	if err != nil {
 		a.fail(w, r, err)
 		return
@@ -103,6 +103,11 @@ func (a *api) deleteSession(w http.ResponseWriter, r *http.Request, c caller) {
 }
 
 func (a *api) sync(w http.ResponseWriter, r *http.Request, c caller) {
+	if wait := a.syncs.start(c.user.ID); wait > 0 {
+		retryAfter(w, &auth.RateLimitError{RetryAfter: wait})
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "Too much syncing. Try again later.")
+		return
+	}
 	// A whole library over a slow connection needs longer than other requests.
 	// Failing to extend the deadline only means keeping the usual one.
 	control := http.NewResponseController(w)
@@ -118,5 +123,6 @@ func (a *api) sync(w http.ResponseWriter, r *http.Request, c caller) {
 		a.fail(w, r, err)
 		return
 	}
+	a.syncs.sent(c.user.ID, len(result.Stations))
 	writeJSON(w, http.StatusOK, result)
 }

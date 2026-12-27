@@ -90,6 +90,6 @@ func (m *Brevo) SendCode(ctx context.Context, to, code string, validFor time.Dur
 func codeHTML(code string, validFor time.Duration) string {
 	return fmt.Sprintf(`<p>Your Radio Cloud sign-in code is:</p>
 <p style="font-size:28px;font-weight:bold;letter-spacing:4px;font-family:monospace">%s</p>
-<p>It expires in %d minutes. Only the newest code works. If you did not request this, ignore this email.</p>
+<p>It expires in %d minutes. If you got more than one, use the newest. If you did not request this, ignore this email.</p>
 `, html.EscapeString(code), int(validFor.Minutes()))
 }
