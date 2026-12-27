@@ -59,9 +59,9 @@ Cloud Run > Jobs > Create job:
 3. **Container arguments:** `migrate`.
 4. **Variables and secrets:** the same as the service in step 3. Settings are checked before migrating, so all of them are needed.
 5. **Task timeout:** 5 minutes. **Max retries:** 0.
-6. Create, then **Execute**. Its logs end with `database migrated applied=4` the first time.
+6. Create, then **Execute**. Its logs end with `database migrated applied=5` the first time.
 
-**After any push that adds a file to `migrations/`:** once the new build is done, edit the job, select the newest image, and execute it. Migrations so far only add tables and columns, so running them right after the new version starts is safe. If a migration ever removes or renames something, run the job before the new version takes traffic.
+**After any push that adds a file to `migrations/`:** once the new build is done, edit the job, select the newest image, and execute it. Until the job has run, whatever needs the new tables or columns fails. `00005_starred_tracks.sql` also renames a column, but only syncing uses it, so syncing fails until then and everything else works. If a later migration removes or renames something that released apps depend on, run the job before the new version takes traffic.
 
 ## 5. The domain
 

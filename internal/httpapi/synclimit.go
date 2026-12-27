@@ -4,14 +4,23 @@ import (
 	"maps"
 	"sync"
 	"time"
+
+	"github.com/armanmaurya/InternetRadio-cloud/internal/library"
 )
+
+const day = 24 * time.Hour
 
 // Limits on syncing for each account, so that one cannot keep the server busy
 // or run up its traffic. The app in normal use stays far below them.
 const (
+	syncsAtOnce    = 4 // each may hold a 2 MB request in memory
 	syncsPerMinute = 20
 	syncsPerHour   = 120
-	stationsPerDay = 30_000 // sent to the account's devices
+
+	// Sent to the account's devices: at least 10 times the largest library.
+	stationsPerDay = 30_000
+	tracksPerDay   = 150_000
+	removedPerDay  = 600_000 // IDs of removed stations and songs
 )
 
 // syncLimits counts what each account uses. The counts are only in memory, to
@@ -26,8 +35,11 @@ type syncLimits struct {
 }
 
 type syncUse struct {
+	active       int
 	minute, hour window // syncs
-	day          window // stations
+
+	// Sent in a day.
+	stations, tracks, removed window
 }
 
 // window counts from its first use until its length has passed.
@@ -40,8 +52,8 @@ func newSyncLimits() *syncLimits {
 	return &syncLimits{now: time.Now, users: map[string]*syncUse{}}
 }
 
-// start counts a sync and returns zero, or returns how long the account has to
-// wait. A refused sync does not count.
+// start counts a sync and returns zero, after which done must be called, or
+// returns how long the account has to wait. A refused sync does not count.
 func (l *syncLimits) start(userID string) time.Duration {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -55,22 +67,36 @@ func (l *syncLimits) start(userID string) time.Duration {
 	wait := max(
 		u.minute.wait(now, time.Minute, syncsPerMinute),
 		u.hour.wait(now, time.Hour, syncsPerHour),
-		u.day.wait(now, 24*time.Hour, stationsPerDay),
+		u.stations.wait(now, day, stationsPerDay),
+		u.tracks.wait(now, day, tracksPerDay),
+		u.removed.wait(now, day, removedPerDay),
 	)
+	if wait == 0 && u.active >= syncsAtOnce {
+		wait = 5 * time.Second
+	}
 	if wait == 0 {
+		u.active++
 		u.minute.used++
 		u.hour.used++
 	}
 	return wait
 }
 
-// sent counts the stations in the answer to a sync.
-func (l *syncLimits) sent(userID string, stations int) {
+// done ends a sync.
+func (l *syncLimits) done(userID string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if u := l.users[userID]; u != nil {
-		u.day.used += stations
-	}
+	l.users[userID].active--
+}
+
+// sent counts what is in the answer to a sync, before it is done.
+func (l *syncLimits) sent(userID string, r library.Result) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	u := l.users[userID]
+	u.stations.used += len(r.Stations)
+	u.tracks.used += len(r.Tracks)
+	u.removed.used += len(r.Removed) + len(r.RemovedTracks)
 }
 
 // sweep forgets accounts that have not synced for a day, once an hour.
@@ -80,7 +106,7 @@ func (l *syncLimits) sweep(now time.Time) {
 	}
 	l.swept = now
 	maps.DeleteFunc(l.users, func(_ string, u *syncUse) bool {
-		return now.Sub(u.hour.start) >= time.Hour && now.Sub(u.day.start) >= 24*time.Hour
+		return u.active == 0 && now.Sub(u.hour.start) >= time.Hour && now.Sub(u.stations.start) >= day
 	})
 }
 

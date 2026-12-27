@@ -13,13 +13,13 @@ Assumed reason: people use the app on both phone and TV, or switch phones, and t
 ## Decided
 
 - The server is written in plain Go, in this separate repo.
-- Stations only for now.
+- Stations and saved songs. Nothing else is synced for now.
 - Sign-in is by emailed one-time code only. No passwords, no social sign-in.
 - Postgres for the database. Email through Resend or Brevo, chosen by `EMAIL_PROVIDER` (default Resend). Codes come from `noreply@radiocloudnetwork.com`.
 - Sync works station by station, not by uploading the whole library.
 - Publishing stations to Radio Browser will be removed from the app, so a station's ID will no longer change.
 - For a signed-in user the server is the source of truth, and the app adapts to the server's design.
-- Whenever a merge conflict occurs, the user chooses, without exception. The server never picks a side. Changes that do not clash merge by themselves.
+- When two devices change the same thing, the last one to sync wins, and the user is never asked. The server never picks a side: it reports the conflict and the app settles it (see "Applying changes"). Changes that do not clash merge by themselves.
 - Each user has their own copy of a station, at most one per station ID.
 - Volume is not synced. It stays on each device.
 - Work goes step by step, starting with accounts, database, email and authentication.
@@ -38,8 +38,9 @@ Assumed reason: people use the app on both phone and TV, or switch phones, and t
 4. TV sign-in: the TV shows a QR code and a short code that a signed-in phone approves, with email entry as fallback.
 5. Before public release: hosting, privacy policy, Play data safety form, and a public web page for account deletion (Google Play requires one as well as in-app deletion).
 6. Admin pages and a fixed sign-in code for development. Built after step 2, ahead of the others.
+7. Saved songs: sync the songs a user has starred.
 
-The order of steps 2 to 5 is proposed. Listening history, starred tracks, schedules and settings are out of scope.
+The order of steps 2 to 5 is proposed. Listening history, schedules and settings are out of scope.
 
 ## Step 1 (proposed)
 
@@ -188,7 +189,7 @@ The server does not store conflicts, and the user is never asked about them. The
 The resend is based on the `version` from the conflict response, so it applies unless another device changed the same thing in between, which is a new conflict.
 
 - **Same time:** a sync locks the user's row, so syncs for one user take turns.
-- **Versions:** a sync that changes something raises `users.library_version` by one and stamps it on every row it changed. One that changes nothing does not.
+- **Versions:** a sync that changes something raises `users.sync_version` by one and stamps it on every row it changed. One that changes nothing does not.
 - **Repeats:** `batch` counts up from 1 in each session, and the session stores the last one applied. The device must resend an unanswered batch unchanged. The server writes nothing for a batch it has already applied, but works out its conflicts again, so a lost response loses nothing.
 
 ### Order
@@ -207,16 +208,17 @@ Nothing is deleted on the account.
 ### Tables
 
 - `stations`: `user_id` (cascade on delete), `station_id` uuid, `name`, `url`, `url_resolved`, `homepage`, `favicon`, `tags` text[], `country_code`, `subdivision`, `language_codes` text[], `codec`, `bitrate`, `geo_lat`, `geo_long`, `is_custom`, `position`, `added_at`, `version`, `removed_at`. Primary key `(user_id, station_id)`, index on `(user_id, version)`.
-- `users` gains `library_version`, starting at 0.
+- `users` gains `sync_version`, starting at 0. It was called `library_version` until step 7.
 - `sessions` gains `last_batch`, starting at 0.
 
 ### Limits
 
-- 2,000 stations per user, and 10,000 rows including removed ones.
+- 2,000 stations per user, and 10,000 rows including removed ones, of which the oldest make room for new stations.
 - Each station up to 16 KB of text, with a name and stream URL required. The largest of 18,634 real stations measured on Radio Browser needed 1.8 KB, so this leaves plenty of room. A larger picture pasted in as a `data:` logo link is refused as `invalid`. Links are not checked further, as about 1% of real stations have a broken logo value such as `null`.
 - `added_at` from 1970 (sent by the app when it has no date) up to 2100, otherwise `invalid`. Postgres can store dates that JSON cannot hold, and one of those would break every later answer to the account.
-- Each account may sync 20 times a minute and 120 times an hour, and be sent 30,000 stations a day (15 times the largest library). Beyond that the answer is 429 `rate_limited` with `Retry-After`. The app sends at most about 6 a minute. The counts are kept in memory, so they cost no database writes; a restart clears them, and each copy of the server counts on its own.
-- Removed rows are kept for as long as the account exists. They hold only an ID, and deleting them would let an old device bring stations back.
+- Each account may sync 20 times a minute and 120 times an hour, with 4 at once, and be sent 30,000 stations, 150,000 songs and 600,000 IDs of removed ones a day, at least 10 times the largest library. Beyond that the answer is 429 `rate_limited` with `Retry-After`. The app sends at most about 6 a minute. The counts are kept in memory, so they cost no database writes; a restart clears them, and each copy of the server counts on its own.
+- An answer stays in memory until the device has read it, which a slow one can stretch to 2 minutes. So answers are written in pieces instead of being built a second time as JSON, and only 3 answers that take over 2 MB of memory may exist at once. The next one gets 429 with `Retry-After: 60`, and its changes are not applied, so the device sends the same batch again. 2,000 ordinary stations or about 3,000 songs fit in 2 MB, so only a first sync of a larger library needs one of the 3 places. With completely full accounts attacking, the server stayed at 227 MB. Before this, one account asking 20 times for a huge library crashed a server with 512 MB.
+- Removed rows hold only an ID, and stop an old device from bringing stations back. They are kept until the account has 10,000 rows; then each new station replaces the oldest removed one, or years of adding and removing would leave the account full for good. A device that has not synced since a removal that old keeps the station, but only a first sync or an edit on that device can bring it back to the account.
 
 ### Code
 
@@ -376,3 +378,53 @@ The users and user pages show only station counts. Stations are on their own pag
 - A new `internal/admin` package, mounted under `/admin/` by `internal/httpapi`, so requests are logged the same way.
 - `internal/auth` gains a way to check a code without creating a session, and to delete an account inside a caller's transaction.
 - A third migration adds `admin_sessions` and `admin_audit`.
+
+## Step 7: saved songs
+
+A song the user stars in the app is synced like a station, through the same request. It belongs to the station it was playing on, which need not be in the library, and removing a station leaves its songs.
+
+### Route
+
+`POST /v1/me/sync` takes three more kinds of change in the same `changes` list:
+
+```json
+{"op": "star", "id": "…", "starred_at": "…", "track": {"station_id": "…", "title": "…", "raw_title": "…", "artist": "…", "cover_url": "…"}}
+{"op": "edit_track", "id": "…", "track": {"title": "…", "artist": "…", "cover_url": "…"}}
+{"op": "unstar", "id": "…"}
+```
+
+The answer gains `tracks`, a list of `{"id", "track", "starred_at"}` sorted newest first, and `removed_tracks`, a list of IDs. `since`, `version`, `full`, `batch` and `refused` cover stations and songs together.
+
+`id` is made once by the app from the station's ID and the raw title (a version 5 UUID), so two devices that save the same song make the same ID. The server accepts any UUID and does not check how it was made. The app keeps the ID with the song, even if the title is corrected.
+
+### Applying changes
+
+| Change | Song is saved | Song was removed, or never seen |
+|---|---|---|
+| `star` | Keep the account's copy and date, and fill in an artist or cover it lacks | Save it, with the new details and date |
+| `edit_track` | Replace the title, and fill in an artist or cover it lacks. The station and raw title never change | Do nothing |
+| `unstar` | Mark it removed and blank its details | Do nothing |
+
+- **No conflicts:** a song is either saved or not, so the last device to say so is right and there is nothing to choose.
+- **Title:** the app cleans it up a few seconds after a song starts, which may be after it was starred, so it can change. The app looks up the artist and cover by itself too, and different devices can find different ones. Only filling in missing ones keeps devices from overwriting each other forever.
+- **What the account kept:** the answer always includes the account's side of every song in the batch, in `tracks` or `removed_tracks`, even if `since` says the device has it. That tells the device when its edit had no effect.
+- **First sync on a device:** as for stations, the app does not send a `star` for songs in the answer's `removed_tracks`.
+
+### Table
+
+`starred_tracks`: `version`, `starred_at`, `removed_at`, `user_id` (cascade on delete), `track_id`, `station_id` (empty once removed), `title`, `raw_title`, `artist`, `cover_url`. Primary key `(user_id, track_id)`. There is no index on `version`: even with all 50,000 rows, finding what changed takes about 6 ms.
+
+Each user has their own copy of a song. Sharing one between users would let whoever saves it first choose the title and picture that everyone else sees.
+
+One version counter covers stations and songs. That needs no second `since`, and no released app syncs only stations.
+
+### Limits
+
+- 15,000 songs per user, and 50,000 rows including removed ones, of which the oldest make room as for stations. 15,000 ordinary songs take about 5 MB in the database, and a full download of them with 2,000 stations is about 6.5 MB. Beyond that `star` is refused with `library_full`, which here is only about songs.
+- 1 KB for title, raw title, artist and cover link together, also enforced by the database. A title and station ID are required. `starred_at` follows the rule for `added_at`. Otherwise `invalid`.
+- Songs count towards the limits on syncing in step 2.
+
+### Not included
+
+- The lyrics a user picked. The app also sets them by itself, so devices would overwrite each other.
+- The station's name, which only a list of saved songs from all stations would need.

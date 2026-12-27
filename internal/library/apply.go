@@ -25,6 +25,9 @@ type change struct {
 
 	From string `json:"from"` // for move
 	To   string `json:"to"`
+
+	Track     *Track    `json:"track"`      // for star, and what is new for edit_track
+	StarredAt time.Time `json:"starred_at"` // for star
 }
 
 type fromTo struct {
@@ -66,9 +69,9 @@ const (
 
 type fieldKey struct{ id, field string }
 
-// applier works out what a batch of changes does to the stations in rows. It
-// only changes memory, so a repeated batch can be run again to find its
-// conflicts and then thrown away.
+// applier works out what a batch of changes does to the stations in rows and the
+// songs in tracks. It only changes memory, so a repeated batch can be run again
+// to find its conflicts and then thrown away.
 //
 // It never settles a conflict: whenever the account no longer matches what the
 // device's change was based on, the change is left out and reported instead.
@@ -78,6 +81,11 @@ type applier struct {
 	total  int // the same plus removed markers
 	repeat bool
 	since  int64
+
+	tracks      map[string]*trackRow
+	sentTracks  []string // the IDs of all songs in the batch
+	liveTracks  int      // like live and total
+	totalTracks int
 
 	conflicts map[fieldKey]Conflict
 	refused   []Refusal
@@ -94,6 +102,12 @@ func (a *applier) apply(index int, c change) {
 		reason = a.move(c)
 	case "remove":
 		reason = a.remove(c)
+	case "star":
+		reason = a.star(c)
+	case "edit_track":
+		reason = a.editTrack(c)
+	case "unstar":
+		a.unstar(c)
 	default:
 		reason = ReasonInvalid
 	}
@@ -103,13 +117,13 @@ func (a *applier) apply(index int, c change) {
 }
 
 func (a *applier) add(c change) (refusal string) {
-	if c.Station == nil || !c.Station.valid() || !validPosition(c.Position) || !validAddedAt(c.AddedAt) {
+	if c.Station == nil || !c.Station.valid() || !validPosition(c.Position) || !validDate(c.AddedAt) {
 		return ReasonInvalid
 	}
 	c.Station.Tags, c.Station.LanguageCodes = orEmpty(c.Station.Tags), orEmpty(c.Station.LanguageCodes)
 
 	r := a.rows[c.ID]
-	if r != nil && !r.removed { // both have it: ask about everything that differs
+	if r != nil && !r.removed { // both have it: report everything that differs
 		a.forget(c.ID)
 		for name, f := range fields {
 			account, device := f.get(&r.station), f.get(c.Station)
@@ -128,7 +142,7 @@ func (a *applier) add(c change) (refusal string) {
 		if r == nil || !r.ownGone {
 			return ReasonLibraryFull
 		}
-	} else if a.live >= maxStations || (r == nil && a.total >= maxRows) {
+	} else if a.live >= maxStations {
 		return ReasonLibraryFull
 	}
 	if r == nil {

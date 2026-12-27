@@ -54,6 +54,8 @@ type response struct {
 	}
 	Version  int64
 	Stations []library.Entry
+	Tracks   []library.TrackEntry
+	Removed  []string `json:"removed_tracks"`
 
 	DeviceCode              string `json:"device_code"`
 	UserCode                string `json:"user_code"`
@@ -219,6 +221,31 @@ func TestSync(t *testing.T) {
 	c.do("POST", "/v1/me/sync", alice, `{"since":-1}`, 400, "invalid_request")
 	c.do("POST", "/v1/me/sync", alice, `{"since":0,"pad":"`+strings.Repeat("a", maxBody)+`"}`, 200, "") // over the usual limit
 	c.do("POST", "/v1/me/sync", alice, `{"since":0,"pad":"`+strings.Repeat("a", maxSyncBody)+`"}`, 413, "too_large")
+}
+
+func TestSyncSongs(t *testing.T) {
+	c := setup(t)
+	alice, bob := c.signIn("alice@example.com", "Phone"), c.signIn("bob@example.com", "TV")
+	const id = "5e1f1c2a-7d1f-5b7e-9d3a-0c9f3f0f8a11"
+	star := `{"since":0,"batch":1,"changes":[{"op":"star","id":"` + id + `","starred_at":"2026-12-27T10:00:00Z","track":{
+		"station_id":"960761d5-0601-11e8-ae97-52543be04c81","title":"Feeling Good","raw_title":"NINA SIMONE - Feeling Good",
+		"artist":"Nina Simone","cover_url":"https://img.test/1.jpg"}}]}`
+
+	out, _ := c.do("POST", "/v1/me/sync", alice, star, 200, "")
+	if out.Version != 1 || len(out.Tracks) != 1 || out.Tracks[0].ID != id || out.Tracks[0].Track.Title != "Feeling Good" {
+		t.Errorf("sync = %+v", out)
+	}
+	if out, _ := c.do("POST", "/v1/me/sync", bob, `{"since":0}`, 200, ""); len(out.Tracks)+len(out.Removed) != 0 {
+		t.Errorf("another user sees %+v", out)
+	}
+	out, _ = c.do("POST", "/v1/me/sync", alice, `{"since":1,"batch":2,"changes":[{"op":"unstar","id":"`+id+`"}]}`, 200, "")
+	if len(out.Tracks) != 0 || len(out.Removed) != 1 || out.Removed[0] != id {
+		t.Errorf("after removing it: %+v", out)
+	}
+	c.do("POST", "/v1/me/sync", "", star, 401, "unauthenticated")
+	if logs := c.logs.String(); strings.Contains(logs, "status=0") || strings.Contains(logs, "Feeling Good") {
+		t.Errorf("logs lack the status or name a song:\n%s", logs)
+	}
 }
 
 func discard() *slog.Logger { return slog.New(slog.DiscardHandler) }

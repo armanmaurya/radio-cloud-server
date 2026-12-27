@@ -83,27 +83,32 @@ var fields = map[string]field{
 	"region":         newField(func(s *Station) *Region { return &s.Region }, same),
 }
 
-// valid reports whether a station can be stored.
-func (s *Station) valid() bool {
-	size := 0
-	for _, text := range slices.Concat(s.Tags, s.LanguageCodes, []string{s.Name, s.Stream.URL, s.Stream.URLResolved,
-		s.Stream.Codec, s.Homepage, s.Favicon, s.Region.CountryCode, s.Region.Subdivision}) {
-		if strings.ContainsRune(text, 0) { // Postgres cannot store it
-			return false
-		}
+func (s *Station) texts() []string {
+	return slices.Concat(s.Tags, s.LanguageCodes, []string{s.Name, s.Stream.URL, s.Stream.URLResolved,
+		s.Stream.Codec, s.Homepage, s.Favicon, s.Region.CountryCode, s.Region.Subdivision})
+}
+
+func (s *Station) size() (size int) {
+	for _, text := range s.texts() {
 		size += len(text) + 1 // the 1 also bounds the number of empty tags
 	}
-	return size <= maxStationSize && s.Stream.Bitrate >= 0 &&
+	return size
+}
+
+// valid reports whether a station can be stored.
+func (s *Station) valid() bool {
+	hasZero := func(text string) bool { return strings.ContainsRune(text, 0) } // Postgres cannot store it
+	return s.size() <= maxStationSize && !slices.ContainsFunc(s.texts(), hasZero) && s.Stream.Bitrate >= 0 &&
 		strings.TrimSpace(s.Name) != "" && strings.TrimSpace(s.Stream.URL) != ""
 }
 
 // The app sends 1970 for stations it has no date for.
-var earliestAdded, latestAdded = time.Unix(0, 0), time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
+var earliestDate, latestDate = time.Unix(0, 0), time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
 
-// validAddedAt keeps out dates that Postgres can store but JSON cannot hold.
+// validDate keeps out dates that Postgres can store but JSON cannot hold.
 // One of those would break every later answer to the account.
-func validAddedAt(t time.Time) bool {
-	return !t.Before(earliestAdded) && t.Before(latestAdded)
+func validDate(t time.Time) bool {
+	return !t.Before(earliestDate) && t.Before(latestDate)
 }
 
 // Not ending in 0 guarantees there is always room for a position before it.

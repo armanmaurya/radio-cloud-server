@@ -51,6 +51,14 @@ func (f *fixture) user(email string) (id string) {
 	return id
 }
 
+func (f *fixture) count(query string) (n int) {
+	f.t.Helper()
+	if err := f.pool.QueryRow(f.t.Context(), query).Scan(&n); err != nil {
+		f.t.Fatal(err)
+	}
+	return n
+}
+
 // device is a signed-in device that follows the protocol but keeps no library.
 type device struct {
 	*fixture
@@ -321,7 +329,7 @@ func TestChangedHereRemovedThere(t *testing.T) {
 			quiet(t, phone.sync(remove(jazz, station("Jazz"), "V")))
 			r := tv.sync(change)
 			wantConflict(t, r, "removed", true, false)
-			wantRemoved(t, r, jazz) // stays removed until the user chooses
+			wantRemoved(t, r, jazz) // stays removed until the device settles it
 			if len(r.Stations) != 0 {
 				t.Errorf("got %+v", r.Stations)
 			}
@@ -372,7 +380,7 @@ func TestRepeatedBatch(t *testing.T) {
 	tv.sync()
 	quiet(t, tv.sync(move(jazz, "k", "a"), add(two, station("Two again")), remove(three, station("Three"), "V")))
 	again := phone.send(req)
-	// Everything that no longer matches is asked about, and nothing is written.
+	// Everything that no longer matches is reported, and nothing is written.
 	var asked []string
 	for _, c := range again.Conflicts {
 		asked = append(asked, c.ID[len(c.ID)-1:]+" "+c.Field)
@@ -511,9 +519,94 @@ func TestLibraryFull(t *testing.T) {
 	wantFull(phone.send(req)) // the same answer when repeated
 	quiet(t, phone.sync(remove(jazz, station("Jazz"), "V"), add(stationID(2), station("Two"))))
 
-	fill(maxStations+1, maxRows, true)
-	wantFull(phone.sync(remove(stationID(2), station("Two"), "V"), add(stationID(3), station("Three"))))
-	quiet(t, phone.sync(add(stationID(2), station("Two")))) // restoring needs no new row
+}
+
+// Markers of removed stations and songs must not fill up an account for good.
+// The oldest make room for new ones.
+func TestOldestMarkersMakeRoom(t *testing.T) {
+	f := setup(t)
+	user, other := f.user("alice@example.com"), f.user("bob@example.com")
+	fill := func(user string, version, stations, songs int) {
+		f.exec(`INSERT INTO stations SELECT $1, gen_random_uuid(), '', '', '', '', 0, '', '', '{}', '{}', '', '',
+			NULL, NULL, false, '', now(), $2, now() FROM generate_series(1, $3::int)`, user, version, stations)
+		f.exec(`INSERT INTO starred_tracks SELECT $2, now(), now(), $1, gen_random_uuid(), NULL, '', '', '', ''
+			FROM generate_series(1, $3::int)`, user, version, songs)
+	}
+	fill(user, 1, 2, 2) // the oldest
+	fill(user, 2, maxRows-2-1, maxTrackRows-2-1)
+	fill(other, 0, 5, 5) // older still, but another user's
+	f.exec(`UPDATE users SET sync_version = 2 WHERE id = $1`, user)
+	d := f.device(user)
+	d.since = 2
+	quiet(t, d.sync(add(jazz, station("Jazz")), star(song, track("a")))) // the last free row
+	quiet(t, d.sync(remove(jazz, station("Jazz"), "V"), unstar(song)))
+
+	count := func(what string, want int, query string) {
+		t.Helper()
+		if n := f.count(query); n != want {
+			t.Errorf("%s: %d, want %d", what, n, want)
+		}
+	}
+	for i := 2; i <= 4; i++ { // one more each time than the oldest version has room for
+		r := quiet(t, d.sync(add(stationID(i), station("New")), star(trackID(i), track("new"))))
+		if len(r.Stations) != 1 || len(r.Tracks) != 1 {
+			t.Fatalf("not added: %+v", r)
+		}
+		old := max(0, 3-i)
+		count("oldest stations", old, `SELECT count(*) FROM stations WHERE version = 1`)
+		count("oldest songs", old, `SELECT count(*) FROM starred_tracks WHERE version = 1`)
+	}
+	count("stations", maxRows+5, `SELECT count(*) FROM stations`)
+	count("songs", maxTrackRows+5, `SELECT count(*) FROM starred_tracks`)
+	count("live ones", 6, `SELECT (SELECT count(*) FROM stations WHERE removed_at IS NULL)
+		+ (SELECT count(*) FROM starred_tracks WHERE removed_at IS NULL)`)
+	count("the newest markers", 2, `SELECT (SELECT count(*) FROM stations WHERE version = 4 AND removed_at IS NOT NULL)
+		+ (SELECT count(*) FROM starred_tracks WHERE version = 4 AND removed_at IS NOT NULL)`)
+
+	quiet(t, d.sync(add(jazz, station("Jazz")), star(song, track("a")))) // bringing one back needs no room
+	count("stations after that", maxRows+5, `SELECT count(*) FROM stations`)
+}
+
+// Answers are held in memory until the device has read them, so only a few may
+// be large at the same time.
+func TestLargeAnswersTakeTurns(t *testing.T) {
+	f := setup(t)
+	large, small := f.device(f.user("large@example.com")), f.device(f.user("small@example.com"))
+	f.exec(`INSERT INTO stations SELECT $1, gen_random_uuid(), 'n', 'u', '', '', 1, repeat('a', 16000), '', '{}', '{}', '', '',
+		NULL, NULL, false, 'V', now(), 1, NULL FROM generate_series(1, 150)`, large.user)
+	f.exec(`UPDATE users SET sync_version = 1 WHERE id = $1`, large.user)
+
+	var open []Result
+	for range maxLarge {
+		open = append(open, large.send(Request{}))
+	}
+	req := Request{Batch: 1, Changes: []json.RawMessage{raw(star(song, track("a")))}}
+	if _, err := f.Sync(t.Context(), large.user, large.session, req); !errors.Is(err, ErrBusy) {
+		t.Fatalf("one too many: %v", err)
+	}
+	quiet(t, small.sync(add(jazz, station("jazz")))) // others do not notice
+
+	open[0].Done()
+	open[0].Done() // twice is harmless
+	res := large.send(req)
+	if len(res.Tracks) != 1 || res.Version != 2 {
+		t.Errorf("the refused batch was not applied when sent again: version %d", res.Version)
+	}
+	if _, err := f.Sync(t.Context(), large.user, large.session, Request{}); !errors.Is(err, ErrBusy) {
+		t.Errorf("one too many again: %v", err)
+	}
+	res.Done()
+	for _, r := range open[1:] {
+		r.Done()
+	}
+	// A sync that takes a place and then fails gives it back.
+	f.exec(`ALTER TABLE starred_tracks RENAME TO gone`)
+	if _, err := f.Sync(t.Context(), large.user, large.session, Request{}); err == nil || errors.Is(err, ErrBusy) {
+		t.Errorf("without the songs table: %v", err)
+	}
+	if n := len(f.large); n != 0 {
+		t.Errorf("%d places still taken", n)
+	}
 }
 
 func TestRequestRules(t *testing.T) {

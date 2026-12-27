@@ -1,5 +1,5 @@
-// Package library keeps each user's stations in sync between their devices.
-// The rules are described in docs/design.md, step 2.
+// Package library keeps each user's stations and saved songs in sync between
+// their devices. The rules are described in docs/design.md, steps 2 and 7.
 package library
 
 import (
@@ -18,7 +18,19 @@ import (
 const (
 	maxChanges  = 500
 	maxStations = 2_000
-	maxRows     = 10_000 // stations plus removed markers
+	maxRows     = 10_000 // stations plus removed markers, of which the oldest make room
+
+	// An answer stays in memory until the device has read it, which may take
+	// minutes. Few take more than largeAnswer bytes: 2,000 ordinary stations or
+	// about 3,000 songs fit. Of those over it only maxLarge may exist at a time,
+	// or a few accounts with huge libraries could use up the memory.
+	largeAnswer = 2 << 20
+	maxLarge    = 3
+
+	// About what a station or song, and the ID of a removed one, take in memory
+	// besides their text.
+	itemSize    = 500
+	removedSize = 100
 )
 
 // Reasons for refusing a change.
@@ -31,6 +43,9 @@ var (
 	ErrInvalidRequest = errors.New("invalid sync request")
 	// ErrSignedOut means the account or session was deleted in the meantime.
 	ErrSignedOut = errors.New("signed out")
+	// ErrBusy means there are too many large answers. Nothing was changed, and
+	// the device should send the same request again later.
+	ErrBusy = errors.New("too many large answers")
 )
 
 // Request is what a device sends.
@@ -44,11 +59,45 @@ type Request struct {
 // of the device's own changes.
 type Result struct {
 	Version   int64      `json:"version"`
-	Full      bool       `json:"full"` // Stations is the whole library
+	Full      bool       `json:"full"` // Stations and Tracks are the whole library
 	Stations  []Entry    `json:"stations"`
 	Removed   []string   `json:"removed"`
 	Conflicts []Conflict `json:"conflicts"`
 	Refused   []Refusal  `json:"refused"`
+
+	Tracks        []TrackEntry `json:"tracks"`
+	RemovedTracks []string     `json:"removed_tracks"`
+
+	size   int           // in memory, roughly
+	places chan struct{} // for large answers
+	placed bool
+}
+
+// grow counts another item in the answer, with this much text, and takes a place
+// once the answer is large.
+func (r *Result) grow(text int, removed bool) error {
+	r.size += text + itemSize
+	if removed {
+		r.size += removedSize - itemSize
+	}
+	if r.placed || r.size <= largeAnswer {
+		return nil
+	}
+	select {
+	case r.places <- struct{}{}:
+		r.placed = true
+		return nil
+	default:
+		return ErrBusy
+	}
+}
+
+// Done must be called when the result is no longer needed.
+func (r *Result) Done() {
+	if r.placed {
+		r.placed = false
+		<-r.places
+	}
 }
 
 // Entry is a station in the user's library.
@@ -60,8 +109,9 @@ type Entry struct {
 }
 
 // Conflict is a change that was not applied, because another device changed the
-// same thing first. The user has to choose. Field is a detail of the station,
-// "position", or "removed" with true for the side that removed the station.
+// same thing first. The device settles it by sending its change again, if it
+// wants to. Field is a detail of the station, "position", or "removed" with true
+// for the side that removed the station.
 type Conflict struct {
 	ID      string `json:"id"`
 	Field   string `json:"field"`
@@ -79,14 +129,16 @@ type Refusal struct {
 
 // Service syncs libraries. It is safe for concurrent use.
 type Service struct {
-	db *pgxpool.Pool
+	db    *pgxpool.Pool
+	large chan struct{} // holds one for each large answer
 }
 
 func NewService(db *pgxpool.Pool) *Service {
-	return &Service{db: db}
+	return &Service{db: db, large: make(chan struct{}, maxLarge)}
 }
 
-// Sync applies a device's changes and returns what it has missed.
+// Sync applies a device's changes and returns what it has missed. The caller
+// must call Done on the result.
 func (s *Service) Sync(ctx context.Context, userID, sessionID string, req Request) (Result, error) {
 	if req.Since < 0 || len(req.Changes) > maxChanges || (len(req.Changes) > 0 && req.Batch < 1) {
 		return Result{}, ErrInvalidRequest
@@ -99,7 +151,7 @@ func (s *Service) Sync(ctx context.Context, userID, sessionID string, req Reques
 
 	// Locking the user makes syncs for one account take turns.
 	var version, lastBatch int64
-	err = tx.QueryRow(ctx, `SELECT library_version FROM users WHERE id = $1 FOR UPDATE`, userID).Scan(&version)
+	err = tx.QueryRow(ctx, `SELECT sync_version FROM users WHERE id = $1 FOR UPDATE`, userID).Scan(&version)
 	if err == nil {
 		err = tx.QueryRow(ctx, `SELECT last_batch FROM sessions WHERE id = $1 AND user_id = $2`,
 			sessionID, userID).Scan(&lastBatch)
@@ -116,28 +168,40 @@ func (s *Service) Sync(ctx context.Context, userID, sessionID string, req Reques
 		req.Since = 0
 	}
 
-	result := Result{Refused: []Refusal{}, Conflicts: []Conflict{}}
+	result := Result{Refused: []Refusal{}, Conflicts: []Conflict{}, places: s.large}
+	ok := false
+	defer func() {
+		if !ok {
+			result.Done()
+		}
+	}()
+	var sentTracks []string
 	if len(req.Changes) > 0 {
 		a, err := applyChanges(ctx, tx, userID, req, req.Batch <= lastBatch)
 		if err != nil {
 			return Result{}, err
 		}
 		if !a.repeat {
-			if version, err = save(ctx, tx, userID, sessionID, req.Batch, version, a.rows); err != nil {
+			if version, err = save(ctx, tx, userID, sessionID, req.Batch, version, a); err != nil {
 				return Result{}, err
 			}
 		}
 		result.Refused = append(result.Refused, a.refused...)
 		result.Conflicts = append(result.Conflicts, a.sortedConflicts()...)
+		sentTracks = a.sentTracks
 	}
 
 	result.Version, result.Full = version, req.Since == 0
 	if err := readSince(ctx, tx, userID, req.Since, &result); err != nil {
 		return Result{}, err
 	}
+	if err := readTracks(ctx, tx, userID, req.Since, sentTracks, &result); err != nil {
+		return Result{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return Result{}, fmt.Errorf("sync: %w", err)
 	}
+	ok = true
 	return result, nil
 }
 
@@ -146,6 +210,7 @@ func applyChanges(ctx context.Context, tx pgx.Tx, userID string, req Request, re
 		repeat:    repeat,
 		since:     req.Since,
 		conflicts: map[fieldKey]Conflict{},
+		tracks:    map[string]*trackRow{},
 	}
 	err := tx.QueryRow(ctx, `SELECT count(*) FILTER (WHERE removed_at IS NULL), count(*)
 		FROM stations WHERE user_id = $1`, userID).Scan(&a.live, &a.total)
@@ -162,12 +227,19 @@ func applyChanges(ctx context.Context, tx pgx.Tx, userID string, req Request, re
 	for i, raw := range req.Changes {
 		c, ok := parseChange(raw)
 		changes[i] = parsed{c, ok}
-		if ok {
+		if ok && isTrackOp(c.Op) {
+			a.sentTracks = append(a.sentTracks, c.ID)
+		} else if ok {
 			ids = append(ids, c.ID)
 		}
 	}
 	if a.rows, err = loadRows(ctx, tx, userID, ids); err != nil {
 		return nil, err
+	}
+	if len(a.sentTracks) > 0 {
+		if err := a.loadTracks(ctx, tx, userID, a.sentTracks); err != nil {
+			return nil, err
+		}
 	}
 	for i, c := range changes {
 		if c.ok {
@@ -215,13 +287,13 @@ func loadRows(ctx context.Context, tx pgx.Tx, userID string, ids []string) (map[
 
 // save writes the changed rows under a new version, which it returns, and
 // remembers the batch. The version stays the same if nothing changed.
-func save(ctx context.Context, tx pgx.Tx, userID, sessionID string, batchNumber, version int64, rows map[string]*row) (int64, error) {
+func save(ctx context.Context, tx pgx.Tx, userID, sessionID string, batchNumber, version int64, a *applier) (int64, error) {
 	batch := &pgx.Batch{}
 	batch.Queue(`UPDATE sessions SET last_batch = $1 WHERE id = $2`, batchNumber, sessionID)
 
 	next := version + 1
-	for _, id := range slices.Sorted(maps.Keys(rows)) {
-		r := rows[id]
+	for _, id := range slices.Sorted(maps.Keys(a.rows)) {
+		r := a.rows[id]
 		if !r.changed {
 			continue
 		}
@@ -244,18 +316,25 @@ func save(ctx context.Context, tx pgx.Tx, userID, sessionID string, batchNumber,
 			s.Homepage, s.Favicon, orEmpty(s.Tags), orEmpty(s.LanguageCodes), s.Region.CountryCode,
 			s.Region.Subdivision, s.GeoLat, s.GeoLong, s.IsCustom, r.position, r.addedAt, next, r.removed)
 	}
+	if n := a.total - maxRows; n > 0 {
+		batch.Queue(`DELETE FROM stations WHERE user_id = $1 AND station_id IN (
+			SELECT station_id FROM stations WHERE user_id = $1 AND removed_at IS NOT NULL
+			ORDER BY version, station_id LIMIT $2)`, userID, n)
+	}
+	if a.queueTracks(batch, userID, next) {
+		version = next
+	}
 	if version == next {
-		batch.Queue(`UPDATE users SET library_version = $1 WHERE id = $2`, next, userID)
+		batch.Queue(`UPDATE users SET sync_version = $1 WHERE id = $2`, next, userID)
 	}
 	if err := tx.SendBatch(ctx, batch).Close(); err != nil {
-		return 0, fmt.Errorf("save stations: %w", err)
+		return 0, fmt.Errorf("save changes: %w", err)
 	}
 	return version, nil
 }
 
 // readSince fills in the stations changed after a version, and always those in
-// conflict, so that the device can show the account's side until the user has
-// chosen.
+// conflict, so that the device can base its next change on the account's side.
 func readSince(ctx context.Context, tx pgx.Tx, userID string, since int64, into *Result) error {
 	removed := map[string]bool{}
 	var inConflict []string
@@ -278,6 +357,9 @@ func readSince(ctx context.Context, tx pgx.Tx, userID string, since int64, into 
 		id, r, err := scanRow(rows)
 		if err != nil {
 			return fmt.Errorf("read changes: %w", err)
+		}
+		if err := into.grow(len(id)+r.station.size(), r.removed); err != nil {
+			return err
 		}
 		if r.removed {
 			removed[id] = true

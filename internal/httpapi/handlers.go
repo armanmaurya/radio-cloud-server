@@ -1,7 +1,10 @@
 package httpapi
 
 import (
+	"bufio"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -103,11 +106,15 @@ func (a *api) deleteSession(w http.ResponseWriter, r *http.Request, c caller) {
 }
 
 func (a *api) sync(w http.ResponseWriter, r *http.Request, c caller) {
-	if wait := a.syncs.start(c.user.ID); wait > 0 {
+	refuse := func(wait time.Duration) {
 		retryAfter(w, &auth.RateLimitError{RetryAfter: wait})
 		writeError(w, http.StatusTooManyRequests, "rate_limited", "Too much syncing. Try again later.")
+	}
+	if wait := a.syncs.start(c.user.ID); wait > 0 {
+		refuse(wait)
 		return
 	}
+	defer a.syncs.done(c.user.ID)
 	// A whole library over a slow connection needs longer than other requests.
 	// Failing to extend the deadline only means keeping the usual one.
 	control := http.NewResponseController(w)
@@ -119,10 +126,46 @@ func (a *api) sync(w http.ResponseWriter, r *http.Request, c caller) {
 		return
 	}
 	result, err := a.library.Sync(r.Context(), c.user.ID, c.session.ID, in)
+	if errors.Is(err, library.ErrBusy) {
+		refuse(time.Minute)
+		return
+	}
 	if err != nil {
 		a.fail(w, r, err)
 		return
 	}
-	a.syncs.sent(c.user.ID, len(result.Stations))
-	writeJSON(w, http.StatusOK, result)
+	defer result.Done()
+	a.syncs.sent(c.user.ID, result)
+	writeResult(w, result)
+}
+
+// writeResult writes the same as writeJSON, but in pieces. The usual way would
+// first build the whole answer in memory, up to six times the size of its text.
+func writeResult(w http.ResponseWriter, r library.Result) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	b := bufio.NewWriterSize(w, 32<<10)
+	defer b.Flush() // writing fails only if the client has gone
+	fmt.Fprintf(b, `{"version":%d,"full":%t`, r.Version, r.Full)
+	writeList(b, "stations", r.Stations)
+	writeList(b, "removed", r.Removed)
+	writeList(b, "conflicts", r.Conflicts)
+	writeList(b, "refused", r.Refused)
+	writeList(b, "tracks", r.Tracks)
+	writeList(b, "removed_tracks", r.RemovedTracks)
+	b.WriteString("}\n")
+}
+
+func writeList[T any](b *bufio.Writer, name string, list []T) {
+	fmt.Fprintf(b, `,%q:[`, name)
+	e := json.NewEncoder(b)
+	for i, item := range list {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		if e.Encode(item) != nil {
+			return
+		}
+	}
+	b.WriteByte(']')
 }
