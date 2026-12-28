@@ -1,0 +1,44 @@
+:root {
+  color-scheme: light dark;
+  --fg: #000;
+  --bg: #fff;
+  --soft: #555;
+  --line: #999;
+  font: 1.0625rem/1.55 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --fg: #fff; --bg: #000; --soft: #aaa; --line: #777; }
+}
+* { box-sizing: border-box; }
+body { margin: 0 auto; max-width: 42rem; padding: 1.5rem 1.25rem 3rem; color: var(--fg); background: var(--bg); }
+a { color: inherit; text-underline-offset: .15em; }
+a:hover { text-decoration-thickness: 2px; }
+:focus-visible { outline: 3px solid var(--fg); outline-offset: 2px; }
+
+.home { display: inline-flex; align-items: center; gap: .6rem; font-weight: 600; text-decoration: none; }
+.home img { width: 2.5rem; height: 2.5rem; }
+main { padding: 2.5rem 0; }
+h1 { font-size: 2.1rem; line-height: 1.15; letter-spacing: -.02em; margin: 0 0 1rem; }
+h2 { font-size: 1.3rem; margin: 2.75rem 0 .5rem; }
+h3 { font-size: 1.0625rem; margin: 1.5rem 0 .25rem; }
+p, ul, ol { margin: .5rem 0 1rem; }
+ul, ol { padding-left: 1.3rem; }
+li { margin: .3rem 0; }
+.soft { color: var(--soft); }
+.error { border-left: 4px solid; padding-left: .75rem; font-weight: 600; }
+
+.get { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem 1.25rem; margin: 1.5rem 0; }
+.button, button { font: inherit; font-weight: 600; padding: .6rem 1.1rem; border: 0; border-radius: 4px; color: var(--bg); background: var(--fg); text-decoration: none; cursor: pointer; }
+form { display: grid; gap: .5rem; max-width: 24rem; margin: 1.5rem 0; }
+label { font-weight: 600; }
+input { font: inherit; padding: .6rem .7rem; border: 1px solid var(--line); border-radius: 4px; color: var(--fg); background: var(--bg); }
+button { margin-top: .5rem; justify-self: start; }
+
+code, pre { font: .9em/1.5 ui-monospace, Menlo, Consolas, monospace; }
+pre { overflow-x: auto; padding: .75rem 0 .75rem 1rem; border-left: 1px solid var(--line); }
+h3 code { font-size: 1em; overflow-wrap: anywhere; }
+.table { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; vertical-align: top; padding: .4rem 1rem .4rem 0; border-bottom: 1px solid var(--line); }
+
+footer { display: flex; flex-wrap: wrap; gap: .5rem 1.25rem; padding-top: 1rem; border-top: 1px solid var(--line); font-size: .95rem; }

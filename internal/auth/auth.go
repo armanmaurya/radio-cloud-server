@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/mail"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -78,12 +79,8 @@ func (s *Service) DeleteAccountWith(ctx context.Context, userID string, also fun
 	}
 	defer tx.Rollback(ctx)
 
-	if _, err := tx.Exec(ctx, `UPDATE otps SET email = 'deleted-' || id, consumed_at = coalesce(consumed_at, now())
-		WHERE email = (SELECT email FROM users WHERE id = $1)`, userID); err != nil {
-		return fmt.Errorf("strip email from codes: %w", err)
-	}
-	if _, err := tx.Exec(ctx, `DELETE FROM users WHERE id = $1`, userID); err != nil {
-		return fmt.Errorf("delete account: %w", err)
+	if err := deleteAccount(ctx, tx, userID); err != nil {
+		return err
 	}
 	if also != nil {
 		if err := also(ctx, tx); err != nil {
@@ -94,6 +91,55 @@ func (s *Service) DeleteAccountWith(ctx context.Context, userID string, also fun
 		return fmt.Errorf("delete account: %w", err)
 	}
 	return nil
+}
+
+func deleteAccount(ctx context.Context, tx pgx.Tx, userID string) error {
+	if _, err := tx.Exec(ctx, `UPDATE otps SET email = 'deleted-' || id, consumed_at = coalesce(consumed_at, now())
+		WHERE email = (SELECT email FROM users WHERE id = $1)`, userID); err != nil {
+		return fmt.Errorf("strip email from codes: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM users WHERE id = $1`, userID); err != nil {
+		return fmt.Errorf("delete account: %w", err)
+	}
+	return nil
+}
+
+// DeleteAccountWithCode deletes the account of someone who proves with an
+// emailed code that the address is theirs, for the web page. It reports whether
+// there was an account, never creates one, and returns ErrInvalidCode for a
+// wrong code.
+func (s *Service) DeleteAccountWithCode(ctx context.Context, email, code string, ip netip.Addr) (deleted bool, err error) {
+	email, err = normalizeEmail(email)
+	if err != nil {
+		return false, ErrInvalidCode
+	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return false, fmt.Errorf("delete account: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	used, err := s.useCode(ctx, tx, email, code, ip)
+	if err != nil {
+		return false, err
+	}
+	if used {
+		var userID string
+		err := tx.QueryRow(ctx, `SELECT id::text FROM users WHERE email = $1`, email).Scan(&userID)
+		if err == nil {
+			err, deleted = deleteAccount(ctx, tx, userID), true
+		}
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return false, fmt.Errorf("delete account: %w", err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil { // keeps a counted wrong attempt too
+		return false, fmt.Errorf("delete account: %w", err)
+	}
+	if !used {
+		return false, ErrInvalidCode
+	}
+	return deleted, nil
 }
 
 // cleanup deletes codes and TV sign-ins too old to count towards any limit,

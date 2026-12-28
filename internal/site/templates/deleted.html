@@ -1,0 +1,10 @@
+{{define "title"}}Delete your account | Radio Cloud{{end}}
+{{define "content"}}
+{{if .Found}}
+<h1>Your account is deleted</h1>
+<p>The account for <strong>{{.Email}}</strong> and everything saved in it is gone. Your devices are signed out, and the stations on them stay there.</p>
+{{else}}
+<h1>Nothing to delete</h1>
+<p>There is no account for <strong>{{.Email}}</strong>. If you signed up with another address, <a href="/delete-account">try that one</a>.</p>
+{{end}}
+{{end}}

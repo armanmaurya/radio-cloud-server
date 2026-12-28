@@ -421,3 +421,16 @@ One version counter covers stations and songs. That needs no second `since`, and
 
 - The lyrics a user picked. The app also sets them by itself, so devices would overwrite each other.
 - The station's name, which only a list of saved songs from all stations would need.
+
+## Step 8: public pages
+
+Everything is served from one address, `radiocloudnetwork.com` (decided): the API under `/v1`, `/device`, `/admin`, and public pages for people. Until the domain is moved, the server still runs on `api.radiocloudnetwork.com`.
+
+- `/`: what Radio Cloud is, how to set it up, common questions, and links to the app and the TV sign-in page.
+- `/privacy`: the privacy policy for the app and the service. It must be changed along with what is stored, who hosts it, or what the app connects to.
+- `/delete-account`: deletes an account without the app, as Google Play requires. It emails a code by the usual rules and limits, and the right code deletes the account. Asking for a code looks the same whether or not there is an account. An account is never created here. Forms from other sites are refused by their `Origin`.
+- `/docs`: the API reference, for developers. A test fails if a `/v1` route is missing from it.
+
+The pages are in `internal/site`, server-rendered with `html/template` and `embed` like the others, with a strict CSP, no JavaScript and no new dependencies. Any other unknown address still gets the JSON 404.
+
+They are plain on purpose (decided): black on white, or white on black in dark mode, system fonts, and no colour but the app's icon. The TV sign-in page has the same look.

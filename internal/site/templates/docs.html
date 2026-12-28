@@ -1,0 +1,178 @@
+{{define "title"}}API docs | Radio Cloud{{end}}
+{{define "content"}}
+<h1>API docs</h1>
+<p>This is the API that the Internet Radio app uses. It's for developers: you don't need it to use the app.</p>
+
+<h2>Basics</h2>
+<p>Send and receive JSON over HTTPS. Routes marked "signed in" need the token you get when signing in:</p>
+<pre>Authorization: Bearer &lt;token&gt;</pre>
+<p>A token stops working after 180 days without use. Times are in RFC 3339 format, and IDs are UUIDs. Ignore fields you don't know, as new ones may be added.</p>
+<p>Errors have a fixed <code>code</code> and a message for people:</p>
+<pre>{"error": {"code": "invalid_code", "message": "That code is wrong or has expired."}}</pre>
+<div class="table"><table>
+  <tr><th>Status</th><th>Code</th><th>Meaning</th></tr>
+  <tr><td>400</td><td><code>invalid_request</code></td><td>The request is not valid</td></tr>
+  <tr><td>400</td><td><code>invalid_email</code></td><td>Not an email address</td></tr>
+  <tr><td>401</td><td><code>invalid_code</code></td><td>The emailed code is wrong, used or expired</td></tr>
+  <tr><td>401</td><td><code>unauthenticated</code></td><td>No valid token</td></tr>
+  <tr><td>404</td><td><code>not_found</code></td><td>It doesn't exist, or isn't yours</td></tr>
+  <tr><td>404</td><td><code>invalid_user_code</code></td><td>The TV's code is wrong, used or expired</td></tr>
+  <tr><td>413</td><td><code>too_large</code></td><td>The request is over 16 KB, or 2 MB for sync</td></tr>
+  <tr><td>429</td><td><code>rate_limited</code></td><td>Wait the number of seconds in the <code>Retry-After</code> header</td></tr>
+  <tr><td>500</td><td><code>internal</code></td><td>Something went wrong on the server</td></tr>
+</table></div>
+
+<h3><code>GET /health</code></h3>
+<p>Returns <code>{"status": "ok"}</code> while the server is running.</p>
+
+<h2>Sign in</h2>
+
+<h3><code>POST /v1/auth/code</code></h3>
+<p>Emails a 6-digit code that works for 10 minutes. Returns 202, whether or not the account exists.</p>
+<pre>{"email": "ann@example.com"}</pre>
+
+<h3><code>POST /v1/auth/verify</code></h3>
+<p>Exchanges the code for a token. Creates the account if the address is new.</p>
+<pre>{"email": "ann@example.com", "code": "123456", "device_name": "Pixel 9"}</pre>
+<p>Returns:</p>
+<pre>{
+  "token": "…",
+  "user": {"id": "…", "email": "ann@example.com", "created_at": "2026-12-28T10:00:00Z"}
+}</pre>
+
+<h3><code>POST /v1/auth/logout</code></h3>
+<p>Signed in. Ends this session. Returns 204.</p>
+
+<h2>Sign in on a TV</h2>
+<p>The TV shows a short code, and the user approves it on a phone.</p>
+
+<h3><code>POST /v1/auth/device</code></h3>
+<p>Starts a sign-in on the TV.</p>
+<pre>{"device_name": "Living room TV"}</pre>
+<p>Returns:</p>
+<pre>{
+  "device_code": "…",
+  "user_code": "WDJB-MJHT",
+  "verification_uri": "https://…/device",
+  "verification_uri_complete": "https://…/device?code=WDJBMJHT",
+  "expires_in": 600,
+  "interval": 5
+}</pre>
+<p>Show <code>user_code</code> and the address, and keep <code>device_code</code> secret.</p>
+
+<h3><code>POST /v1/auth/device/token</code></h3>
+<p>The TV asks every <code>interval</code> seconds whether it was approved.</p>
+<pre>{"device_code": "…"}</pre>
+<p>Once approved, it returns the same as <code>/v1/auth/verify</code>, one time only. Until then it returns 400 with one of these codes:</p>
+<div class="table"><table>
+  <tr><th>Code</th><th>What to do</th></tr>
+  <tr><td><code>authorization_pending</code></td><td>Ask again after <code>interval</code> seconds</td></tr>
+  <tr><td><code>slow_down</code></td><td>Add 5 seconds to the interval</td></tr>
+  <tr><td><code>expired_token</code></td><td>Start again</td></tr>
+  <tr><td><code>access_denied</code></td><td>Stop: the user said no</td></tr>
+</table></div>
+
+<h3><code>GET /v1/auth/device/{user_code}</code></h3>
+<p>Signed in. Returns <code>device_name</code>, <code>user_code</code> and <code>expires_at</code>, to show before approving.</p>
+
+<h3><code>POST /v1/auth/device/approve</code></h3>
+<p>Signed in. Approves the TV, or denies it with <code>false</code>. Returns 204.</p>
+<pre>{"user_code": "WDJB-MJHT", "approve": true}</pre>
+
+<h2>Account</h2>
+
+<h3><code>GET /v1/me</code></h3>
+<p>Signed in. Returns <code>{"user": {…}}</code>.</p>
+
+<h3><code>DELETE /v1/me</code></h3>
+<p>Signed in. Deletes the account and everything in it, for good. Returns 204.</p>
+
+<h3><code>GET /v1/me/sessions</code></h3>
+<p>Signed in. Lists the signed-in devices:</p>
+<pre>{"sessions": [{
+  "id": "…", "device_name": "Pixel 9",
+  "created_at": "…", "last_used_at": "…", "current": true
+}]}</pre>
+
+<h3><code>DELETE /v1/me/sessions/{id}</code></h3>
+<p>Signed in. Signs one device out. Returns 204.</p>
+
+<h2>Sync</h2>
+
+<h3><code>POST /v1/me/sync</code></h3>
+<p>Signed in. Sends what the user changed on this device, and returns what changed in the account.</p>
+<pre>{
+  "since": 41,
+  "batch": 7,
+  "changes": [
+    {"op": "move", "id": "…", "from": "a5", "to": "a2V"},
+    {"op": "remove", "id": "…"}
+  ]
+}</pre>
+<ul>
+  <li><code>since</code> is the last <code>version</code> the device received, or 0 the first time.</li>
+  <li><code>batch</code> counts up from 1 in each session. If no answer arrives, send the same batch again, unchanged. It's never applied twice.</li>
+  <li><code>changes</code> has up to 500 changes, and may be empty.</li>
+</ul>
+<p>Returns:</p>
+<pre>{
+  "version": 42,
+  "full": false,
+  "stations": [{"id": "…", "station": {…}, "position": "a5", "added_at": "…"}],
+  "removed": ["…"],
+  "tracks": [{"id": "…", "track": {…}, "starred_at": "…"}],
+  "removed_tracks": ["…"],
+  "refused": [{"index": 0, "id": "…", "op": "add", "reason": "library_full"}]
+}</pre>
+<ul>
+  <li>The server decides. Store what it returns, even where it differs from what you sent.</li>
+  <li>With <code>full</code>, the answer is the whole library. Don't delete something from the device because it's missing there.</li>
+  <li>A refused change has the reason <code>invalid</code> or <code>library_full</code>. The others in the batch still apply.</li>
+</ul>
+
+<h3>Changes to stations</h3>
+<div class="table"><table>
+  <tr><th><code>op</code></th><th>Fields</th><th>What it does</th></tr>
+  <tr><td><code>add</code></td><td><code>station</code>, <code>position</code>, <code>added_at</code></td><td>Adds a station. If the account has it already, the account's copy stays</td></tr>
+  <tr><td><code>edit</code></td><td><code>fields</code></td><td>Changes details, each given as <code>{"from": …, "to": …}</code>. Left out if the account no longer has <code>from</code></td></tr>
+  <tr><td><code>move</code></td><td><code>from</code>, <code>to</code></td><td>Changes the position. Left out if the account no longer has <code>from</code></td></tr>
+  <tr><td><code>remove</code></td><td></td><td>Removes the station and its songs</td></tr>
+</table></div>
+<p>A station looks like this. Only <code>name</code> and <code>stream.url</code> are required:</p>
+<pre>{
+  "name": "Night Jazz",
+  "stream": {"url": "…", "url_resolved": "…", "codec": "MP3", "bitrate": 128},
+  "homepage": "…",
+  "favicon": "…",
+  "tags": ["jazz"],
+  "language_codes": ["en"],
+  "region": {"country_code": "GB", "subdivision": "…"},
+  "geo_lat": null,
+  "geo_long": null,
+  "is_custom": false
+}</pre>
+<p><code>geo_lat</code>, <code>geo_long</code> and <code>is_custom</code> can't be edited later. <code>stream</code> and <code>region</code> are each edited as a whole.</p>
+<p>A position is text made of <code>0-9A-Za-z</code>, up to 100 characters, not ending in <code>0</code>. Stations are sorted by it, byte by byte.</p>
+
+<h3>Changes to songs</h3>
+<div class="table"><table>
+  <tr><th><code>op</code></th><th>Fields</th><th>What it does</th></tr>
+  <tr><td><code>star</code></td><td><code>track</code>, <code>starred_at</code></td><td>Saves a song</td></tr>
+  <tr><td><code>edit_track</code></td><td><code>track</code></td><td>Corrects the title, and fills in a missing artist or cover</td></tr>
+  <tr><td><code>unstar</code></td><td></td><td>Removes a song</td></tr>
+</table></div>
+<pre>{
+  "station_id": "…",
+  "title": "How Deep Is Your Love",
+  "raw_title": "…",
+  "artist": "…",
+  "cover_url": "…"
+}</pre>
+
+<h3>Limits</h3>
+<ul>
+  <li>2,000 stations and 15,000 songs in an account</li>
+  <li>16 KB of text for a station, and 1 KB for a song</li>
+  <li>20 syncs a minute and 120 an hour</li>
+</ul>
+{{end}}

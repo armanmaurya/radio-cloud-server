@@ -1,0 +1,17 @@
+{{define "title"}}Delete your account | Radio Cloud{{end}}
+{{define "content"}}
+<h1>Delete your account</h1>
+<p>This deletes the Radio Cloud account you use in the Internet Radio app. You don't need the app to do it.</p>
+<ul>
+  <li><strong>Deleted for good:</strong> your account, the stations and songs saved in it, and the list of your devices.</li>
+  <li><strong>Not deleted:</strong> stations and songs in the app on your own devices. They stay there and stop syncing.</li>
+  <li><strong>Kept for a while:</strong> server logs for 30 days. The <a href="/privacy">privacy policy</a> lists everything.</li>
+</ul>
+{{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
+<form method="post" action="/delete-account">
+  <label for="email">Your account's email address</label>
+  <input id="email" name="email" type="email" autocomplete="email" maxlength="254" value="{{.Email}}" required>
+  <button type="submit">Email me a code</button>
+</form>
+<p class="soft">The code proves that the account is yours. Nothing is deleted until you enter it.</p>
+{{end}}

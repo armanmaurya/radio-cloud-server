@@ -1,0 +1,14 @@
+{{define "title"}}Delete your account | Radio Cloud{{end}}
+{{define "content"}}
+<h1>Enter the code to delete your account</h1>
+<p>We sent a 6-digit code to <strong>{{.Email}}</strong>. The email calls it a sign-in code. It works for 10 minutes.</p>
+<p>Deleting can't be undone.</p>
+{{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
+<form method="post" action="/delete-account/confirm">
+  <input type="hidden" name="email" value="{{.Email}}">
+  <label for="code">Code</label>
+  <input id="code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="10" required autofocus>
+  <button type="submit">Delete my account</button>
+</form>
+<p>No code? Check your spam folder, or <a href="/delete-account">start again</a>. Changed your mind? Just close this page.</p>
+{{end}}

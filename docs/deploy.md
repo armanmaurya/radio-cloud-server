@@ -26,7 +26,7 @@ Secret Manager > Create secret, one for each. Paste the value only, with no quot
 
 Cloud Run > Deploy container > **Service**.
 
-1. **Source:** "Continuously deploy from a repository". Set up Cloud Build, connect GitHub, choose `armanmaurya/InternetRadio-cloud`, branch `^main$`, build type **Dockerfile**, source location `/Dockerfile`. Each push to `main` then deploys.
+1. **Source:** "Continuously deploy from a repository". Set up Cloud Build, connect GitHub, choose `armanmaurya/radio-cloud-server`, branch `^main$`, build type **Dockerfile**, source location `/Dockerfile`. Each push to `main` then deploys.
 2. **Service name:** `radio-cloud`. **Region:** the one nearest Aiven (step 1).
 3. **Authentication:** allow unauthenticated invocations. The app calls the API without Google sign-in; the server does its own.
 4. **Billing:** request-based. **Minimum instances:** 0. **Maximum instances:** 3.

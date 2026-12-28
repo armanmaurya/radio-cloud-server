@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"net/netip"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/armanmaurya/InternetRadio-cloud/internal/auth"
 	"github.com/armanmaurya/InternetRadio-cloud/internal/library"
+	"github.com/armanmaurya/InternetRadio-cloud/internal/site"
 )
 
 const (
@@ -51,6 +53,7 @@ func New(o Options) http.Handler {
 	a := &api{auth: o.Auth, library: o.Library, syncs: newSyncLimits(), log: o.Log, proxyHops: o.ProxyHops, publicURL: o.PublicURL}
 
 	mux := http.NewServeMux()
+	site.Register(mux, o.Auth, func(r *http.Request) netip.Addr { return clientIP(r, o.ProxyHops) }, o.Log)
 	mux.HandleFunc("GET /health", a.health)
 	mux.HandleFunc("GET /.well-known/assetlinks.json", assetLinks)
 	mux.HandleFunc("POST /v1/auth/code", a.requestCode)
