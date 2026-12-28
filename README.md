@@ -1,13 +1,16 @@
 # Radio Cloud
 
-The server behind the optional account and sync feature of the
-[Internet Radio](https://github.com/armanmaurya/InternetRadio) Android app.
-It keeps a user's stations and saved songs the same on all their devices.
+A backend service that syncs radio stations and saved songs between a user's
+devices. Radio apps use it through a JSON API.
 
 - Sign-in with a code sent by email, no passwords
 - TV sign-in with a QR code
 - Station and saved song sync
 - Admin pages
+
+Apps that use it:
+
+- [Internet Radio](https://github.com/armanmaurya/InternetRadio) for Android
 
 Written in plain Go, with Postgres.
 

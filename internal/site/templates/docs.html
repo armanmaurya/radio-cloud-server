@@ -1,178 +1,598 @@
 {{define "title"}}API docs | Radio Cloud{{end}}
 {{define "content"}}
-<h1>API docs</h1>
-<p>This is the API that the Internet Radio app uses. It's for developers: you don't need it to use the app.</p>
+<div class="wide docs">
+<nav class="contents" aria-label="Contents">
+  <ul>
+    <li><a href="#start">Getting started</a></li>
+    <li><a href="#format">Requests and answers</a></li>
+    <li><a href="#errors">Errors</a></li>
+    <li><a href="#sign-in">Sign in</a>
+      <ul>
+        <li><a href="#send-code">Send a code</a></li>
+        <li><a href="#verify-code">Verify the code</a></li>
+        <li><a href="#sign-out">Sign out</a></li>
+      </ul></li>
+    <li><a href="#tv">TV sign-in</a>
+      <ul>
+        <li><a href="#tv-start">Start</a></li>
+        <li><a href="#tv-poll">Check for approval</a></li>
+        <li><a href="#tv-find">Look up a TV</a></li>
+        <li><a href="#tv-approve">Approve or deny</a></li>
+      </ul></li>
+    <li><a href="#account">Account</a>
+      <ul>
+        <li><a href="#get-account">Get the account</a></li>
+        <li><a href="#delete-account">Delete the account</a></li>
+        <li><a href="#list-devices">List devices</a></li>
+        <li><a href="#remove-device">Sign out a device</a></li>
+      </ul></li>
+    <li><a href="#sync">Sync</a>
+      <ul>
+        <li><a href="#sync-request">Sync changes</a></li>
+        <li><a href="#build">Build a sync client</a></li>
+        <li><a href="#station-changes">Station changes</a></li>
+        <li><a href="#station-fields">Station fields</a></li>
+        <li><a href="#positions">Positions</a></li>
+        <li><a href="#song-changes">Song changes</a></li>
+        <li><a href="#song-ids">Song IDs</a></li>
+      </ul></li>
+    <li><a href="#limits">Limits</a></li>
+    <li><a href="#health">Server status</a></li>
+  </ul>
+</nav>
 
-<h2>Basics</h2>
-<p>Send and receive JSON over HTTPS. Routes marked "signed in" need the token you get when signing in:</p>
-<pre>Authorization: Bearer &lt;token&gt;</pre>
-<p>A token stops working after 180 days without use. Times are in RFC 3339 format, and IDs are UUIDs. Ignore fields you don't know, as new ones may be added.</p>
-<p>Errors have a fixed <code>code</code> and a message for people:</p>
-<pre>{"error": {"code": "invalid_code", "message": "That code is wrong or has expired."}}</pre>
+<div class="reference">
+<h1>API docs</h1>
+<p>The Radio Cloud API, for apps that want to sync radio stations and saved songs.</p>
+
+<h2 id="start">Getting started</h2>
+<p>All addresses start with:</p>
+<pre>https://radiocloudnetwork.com</pre>
+<ol>
+  <li><a href="#send-code">Send a code</a> to the user's email address.</li>
+  <li><a href="#verify-code">Verify the code</a> to get a token, and store it safely.</li>
+  <li><a href="#build">Sync</a>, sending the token with each request.</li>
+</ol>
+<p>For example, this sends a code:</p>
+<pre>curl https://radiocloudnetwork.com/v1/auth/code \
+  -H "Content-Type: application/json" \
+  -d '{"email": "ann@example.com"}'</pre>
+<p>You don't need an API key, and there is nothing to register.</p>
+
+<h2 id="format">Requests and answers</h2>
+<ul>
+  <li><strong>Format:</strong> JSON in UTF-8, over HTTPS. Ignore fields you don't know, as new ones may be added.</li>
+  <li><strong>Token:</strong> endpoints marked "Token needed" expect the header <code>Authorization: Bearer &lt;token&gt;</code>. A token belongs to one device, and stops working after 180 days without use.</li>
+  <li><strong>IDs:</strong> UUIDs. The server always answers with lowercase ones, so store them in lowercase too.</li>
+  <li><strong>Times:</strong> RFC 3339, such as <code>2026-12-28T10:00:00Z</code>. Answers may have fractions of a second.</li>
+  <li><strong>Web pages:</strong> browsers can't call the API from another website, as it doesn't send CORS headers. A web app has to call it from its own server. All its users then share the limits that are counted per network.</li>
+</ul>
+
+<h2 id="errors">Errors</h2>
+<pre>{
+  "error": {
+    "code": "invalid_code",
+    "message": "That code is wrong or has expired."
+  }
+}</pre>
+<p>Use <code>code</code> in your app. <code>message</code> is for developers and may change.</p>
 <div class="table"><table>
   <tr><th>Status</th><th>Code</th><th>Meaning</th></tr>
   <tr><td>400</td><td><code>invalid_request</code></td><td>The request is not valid</td></tr>
   <tr><td>400</td><td><code>invalid_email</code></td><td>Not an email address</td></tr>
   <tr><td>401</td><td><code>invalid_code</code></td><td>The emailed code is wrong, used or expired</td></tr>
-  <tr><td>401</td><td><code>unauthenticated</code></td><td>No valid token</td></tr>
-  <tr><td>404</td><td><code>not_found</code></td><td>It doesn't exist, or isn't yours</td></tr>
+  <tr><td>401</td><td><code>unauthenticated</code></td><td>The token is missing or no longer works. Ask the user to sign in again, and keep what is on the device</td></tr>
+  <tr><td>404</td><td><code>not_found</code></td><td>It doesn't exist</td></tr>
   <tr><td>404</td><td><code>invalid_user_code</code></td><td>The TV's code is wrong, used or expired</td></tr>
-  <tr><td>413</td><td><code>too_large</code></td><td>The request is over 16 KB, or 2 MB for sync</td></tr>
-  <tr><td>429</td><td><code>rate_limited</code></td><td>Wait the number of seconds in the <code>Retry-After</code> header</td></tr>
-  <tr><td>500</td><td><code>internal</code></td><td>Something went wrong on the server</td></tr>
+  <tr><td>413</td><td><code>too_large</code></td><td>The request is too large</td></tr>
+  <tr><td>429</td><td><code>rate_limited</code></td><td>Wait the seconds given in the <code>Retry-After</code> header</td></tr>
+  <tr><td>500</td><td><code>internal</code></td><td>Something went wrong on the server. Try again later, waiting longer each time</td></tr>
 </table></div>
+<p><a href="#tv-poll">Check for approval</a> has four more codes. A proxy in front of the server can also answer with an error that isn't JSON, so go by the status then.</p>
 
-<h3><code>GET /health</code></h3>
-<p>Returns <code>{"status": "ok"}</code> while the server is running.</p>
+<h2 id="sign-in">Sign in</h2>
+<p>There are no passwords. The user types in a code that they get by email.</p>
 
-<h2>Sign in</h2>
+<h3 id="send-code">Send a code</h3>
+<p class="route"><code>POST /v1/auth/code</code></p>
+<p>Emails a 6-digit code that works once, for 10 minutes. Sending a new one cancels the last one.</p>
+<h4>Request</h4>
+<pre>{
+  "email": "ann@example.com"
+}</pre>
+<h4>Response</h4>
+<p>202 with no body, whether or not the account exists.</p>
 
-<h3><code>POST /v1/auth/code</code></h3>
-<p>Emails a 6-digit code that works for 10 minutes. Returns 202, whether or not the account exists.</p>
-<pre>{"email": "ann@example.com"}</pre>
-
-<h3><code>POST /v1/auth/verify</code></h3>
-<p>Exchanges the code for a token. Creates the account if the address is new.</p>
-<pre>{"email": "ann@example.com", "code": "123456", "device_name": "Pixel 9"}</pre>
-<p>Returns:</p>
+<h3 id="verify-code">Verify the code</h3>
+<p class="route"><code>POST /v1/auth/verify</code></p>
+<p>Signs the device in. A new address gets a new account. After 5 wrong tries the code stops working, and the user needs a new one.</p>
+<h4>Request</h4>
+<pre>{
+  "email": "ann@example.com",
+  "code": "123456",
+  "device_name": "Pixel 9"
+}</pre>
+<p>Send <code>code</code> as text, as it can start with 0. The user sees <code>device_name</code> in their list of devices. It can have up to 100 characters.</p>
+<h4>Response</h4>
 <pre>{
   "token": "…",
-  "user": {"id": "…", "email": "ann@example.com", "created_at": "2026-12-28T10:00:00Z"}
+  "user": {
+    "id": "7c1d0c52-3b0e-4b6f-8f5e-2a9d6c4e1b70",
+    "email": "ann@example.com",
+    "created_at": "2026-12-28T10:00:00Z"
+  }
 }</pre>
+<p>The token is only shown here, so store it. <code>user.id</code> never changes. Use it to notice that someone signed in to a different account.</p>
 
-<h3><code>POST /v1/auth/logout</code></h3>
-<p>Signed in. Ends this session. Returns 204.</p>
+<h3 id="sign-out">Sign out</h3>
+<p class="route"><code>POST /v1/auth/logout</code> Token needed</p>
+<p>Signs this device out. Its token stops working at once.</p>
+<h4>Response</h4>
+<p>204 with no body.</p>
 
-<h2>Sign in on a TV</h2>
-<p>The TV shows a short code, and the user approves it on a phone.</p>
+<h2 id="tv">TV sign-in</h2>
+<p>Typing is slow on a TV, so the TV shows a short code and the user approves it on their phone.</p>
+<ol>
+  <li>The TV <a href="#tv-start">starts</a>, and shows the code, the address and a QR code.</li>
+  <li>The user opens the address, checks the code and signs in with their email. Radio Cloud has the page for this, so your app doesn't need one.</li>
+  <li>Meanwhile, the TV keeps <a href="#tv-poll">checking for approval</a>, and gets its token.</li>
+</ol>
+<p>If your app also runs on phones, it can approve TVs itself, using the last two endpoints.</p>
 
-<h3><code>POST /v1/auth/device</code></h3>
-<p>Starts a sign-in on the TV.</p>
-<pre>{"device_name": "Living room TV"}</pre>
-<p>Returns:</p>
+<h3 id="tv-start">Start</h3>
+<p class="route"><code>POST /v1/auth/device</code></p>
+<p>Called by the TV.</p>
+<h4>Request</h4>
+<pre>{
+  "device_name": "Living room TV"
+}</pre>
+<h4>Response</h4>
 <pre>{
   "device_code": "…",
   "user_code": "WDJB-MJHT",
-  "verification_uri": "https://…/device",
-  "verification_uri_complete": "https://…/device?code=WDJBMJHT",
+  "verification_uri": "https://radiocloudnetwork.com/device",
+  "verification_uri_complete": "https://radiocloudnetwork.com/device?code=WDJBMJHT",
   "expires_in": 600,
   "interval": 5
 }</pre>
-<p>Show <code>user_code</code> and the address, and keep <code>device_code</code> secret.</p>
-
-<h3><code>POST /v1/auth/device/token</code></h3>
-<p>The TV asks every <code>interval</code> seconds whether it was approved.</p>
-<pre>{"device_code": "…"}</pre>
-<p>Once approved, it returns the same as <code>/v1/auth/verify</code>, one time only. Until then it returns 400 with one of these codes:</p>
 <div class="table"><table>
-  <tr><th>Code</th><th>What to do</th></tr>
-  <tr><td><code>authorization_pending</code></td><td>Ask again after <code>interval</code> seconds</td></tr>
-  <tr><td><code>slow_down</code></td><td>Add 5 seconds to the interval</td></tr>
-  <tr><td><code>expired_token</code></td><td>Start again</td></tr>
-  <tr><td><code>access_denied</code></td><td>Stop: the user said no</td></tr>
+  <tr><th>Field</th><th>Meaning</th></tr>
+  <tr><td><code>device_code</code></td><td>For checking for approval. Keep it secret and never show it</td></tr>
+  <tr><td><code>user_code</code></td><td>Show this to the user</td></tr>
+  <tr><td><code>verification_uri</code></td><td>Show this too, for typing in</td></tr>
+  <tr><td><code>verification_uri_complete</code></td><td>Show this as a QR code</td></tr>
+  <tr><td><code>expires_in</code></td><td>Seconds until both codes stop working</td></tr>
+  <tr><td><code>interval</code></td><td>Seconds to wait between checks</td></tr>
 </table></div>
 
-<h3><code>GET /v1/auth/device/{user_code}</code></h3>
-<p>Signed in. Returns <code>device_name</code>, <code>user_code</code> and <code>expires_at</code>, to show before approving.</p>
+<h3 id="tv-poll">Check for approval</h3>
+<p class="route"><code>POST /v1/auth/device/token</code></p>
+<p>Called by the TV every <code>interval</code> seconds.</p>
+<h4>Request</h4>
+<pre>{
+  "device_code": "…"
+}</pre>
+<h4>Response</h4>
+<p>Once approved, the same as <a href="#verify-code">Verify the code</a>, one time only. Until then, 400 with one of these codes:</p>
+<div class="table"><table>
+  <tr><th>Code</th><th>What to do</th></tr>
+  <tr><td><code>authorization_pending</code></td><td>Keep asking</td></tr>
+  <tr><td><code>slow_down</code></td><td>Add 5 seconds to the interval</td></tr>
+  <tr><td><code>expired_token</code></td><td>Start again</td></tr>
+  <tr><td><code>access_denied</code></td><td>Stop, the user said no</td></tr>
+</table></div>
 
-<h3><code>POST /v1/auth/device/approve</code></h3>
-<p>Signed in. Approves the TV, or denies it with <code>false</code>. Returns 204.</p>
-<pre>{"user_code": "WDJB-MJHT", "approve": true}</pre>
+<h3 id="tv-find">Look up a TV</h3>
+<p class="route"><code>GET /v1/auth/device/{user_code}</code> Token needed</p>
+<p>Called by the phone, with the code the user typed or scanned. Capitals, spaces and the dash don't matter.</p>
+<p>Always show the TV's name and code, and ask the user before approving. Otherwise someone could send them a code and get their own TV signed in to the user's account.</p>
+<h4>Response</h4>
+<pre>{
+  "device_name": "Living room TV",
+  "user_code": "WDJB-MJHT",
+  "expires_at": "2026-12-28T10:10:00Z"
+}</pre>
 
-<h2>Account</h2>
+<h3 id="tv-approve">Approve or deny</h3>
+<p class="route"><code>POST /v1/auth/device/approve</code> Token needed</p>
+<p>Called by the phone. Use <code>false</code> to deny. The TV is signed in to the phone's account.</p>
+<h4>Request</h4>
+<pre>{
+  "user_code": "WDJB-MJHT",
+  "approve": true
+}</pre>
+<h4>Response</h4>
+<p>204 with no body.</p>
 
-<h3><code>GET /v1/me</code></h3>
-<p>Signed in. Returns <code>{"user": {…}}</code>.</p>
+<h2 id="account">Account</h2>
 
-<h3><code>DELETE /v1/me</code></h3>
-<p>Signed in. Deletes the account and everything in it, for good. Returns 204.</p>
+<h3 id="get-account">Get the account</h3>
+<p class="route"><code>GET /v1/me</code> Token needed</p>
+<h4>Response</h4>
+<pre>{
+  "user": {
+    "id": "7c1d0c52-3b0e-4b6f-8f5e-2a9d6c4e1b70",
+    "email": "ann@example.com",
+    "created_at": "2026-12-28T10:00:00Z"
+  }
+}</pre>
 
-<h3><code>GET /v1/me/sessions</code></h3>
-<p>Signed in. Lists the signed-in devices:</p>
-<pre>{"sessions": [{
-  "id": "…", "device_name": "Pixel 9",
-  "created_at": "…", "last_used_at": "…", "current": true
-}]}</pre>
+<h3 id="delete-account">Delete the account</h3>
+<p class="route"><code>DELETE /v1/me</code> Token needed</p>
+<p>Deletes the account and everything in it, and signs out all its devices. This can't be undone, so ask the user first.</p>
+<h4>Response</h4>
+<p>204 with no body.</p>
 
-<h3><code>DELETE /v1/me/sessions/{id}</code></h3>
-<p>Signed in. Signs one device out. Returns 204.</p>
+<h3 id="list-devices">List devices</h3>
+<p class="route"><code>GET /v1/me/sessions</code> Token needed</p>
+<h4>Response</h4>
+<pre>{
+  "sessions": [
+    {
+      "id": "b5a0f1de-6c1f-4f0b-a3a4-0c7e9d2f5a18",
+      "device_name": "Pixel 9",
+      "created_at": "2026-12-28T10:00:00Z",
+      "last_used_at": "2026-12-28T10:00:00Z",
+      "current": true
+    }
+  ]
+}</pre>
+<p><code>current</code> marks the device that is asking. <code>last_used_at</code> is updated about once a day.</p>
 
-<h2>Sync</h2>
+<h3 id="remove-device">Sign out a device</h3>
+<p class="route"><code>DELETE /v1/me/sessions/{id}</code> Token needed</p>
+<p>The <code>id</code> is from the list of devices.</p>
+<h4>Response</h4>
+<p>204 with no body, or 404 if the account has no such device.</p>
 
-<h3><code>POST /v1/me/sync</code></h3>
-<p>Signed in. Sends what the user changed on this device, and returns what changed in the account.</p>
+<h2 id="sync">Sync</h2>
+<p>One endpoint does it all: send what the user changed on this device, and get back what changed in the account. The server decides. If two devices change the same thing, the first one to sync wins, and the answer tells the other what the account has.</p>
+<p>Stations and saved songs are synced. The server doesn't notify devices, so each has to ask.</p>
+
+<h3 id="sync-request">Sync changes</h3>
+<p class="route"><code>POST /v1/me/sync</code> Token needed</p>
+<h4>Request</h4>
 <pre>{
   "since": 41,
   "batch": 7,
   "changes": [
-    {"op": "move", "id": "…", "from": "a5", "to": "a2V"},
-    {"op": "remove", "id": "…"}
+    {"op": "remove", "id": "3f2b8c1e-7a54-4d0b-9c66-1e5a2f7d8b90"}
   ]
 }</pre>
-<ul>
-  <li><code>since</code> is the last <code>version</code> the device received, or 0 the first time.</li>
-  <li><code>batch</code> counts up from 1 in each session. If no answer arrives, send the same batch again, unchanged. It's never applied twice.</li>
-  <li><code>changes</code> has up to 500 changes, and may be empty.</li>
-</ul>
-<p>Returns:</p>
+<div class="table"><table>
+  <tr><th>Field</th><th>Meaning</th></tr>
+  <tr><td><code>since</code></td><td>The last <code>version</code> this device received, or 0 the first time</td></tr>
+  <tr><td><code>batch</code></td><td>A number for this request, counting up from 1 after each sign-in. Not needed without changes</td></tr>
+  <tr><td><code>changes</code></td><td>Up to 500 <a href="#station-changes">station</a> and <a href="#song-changes">song</a> changes, applied in this order. Use an empty list to only ask what is new</td></tr>
+</table></div>
+<p><strong>Never use a <code>batch</code> number for something else.</strong> The server takes a number it has already applied for a repeat, and ignores its changes without an error.</p>
+<h4>Response</h4>
 <pre>{
   "version": 42,
   "full": false,
-  "stations": [{"id": "…", "station": {…}, "position": "a5", "added_at": "…"}],
-  "removed": ["…"],
-  "tracks": [{"id": "…", "track": {…}, "starred_at": "…"}],
-  "removed_tracks": ["…"],
-  "refused": [{"index": 0, "id": "…", "op": "add", "reason": "library_full"}]
+  "stations": [
+    {
+      "id": "9d4e6a70-15c8-4b3f-8a2d-6f0b7c91e254",
+      "station": {
+        "name": "Night Jazz",
+        "stream": {
+          "url": "https://example.com/jazz.mp3",
+          "url_resolved": "",
+          "codec": "MP3",
+          "bitrate": 128
+        },
+        "homepage": "",
+        "favicon": "",
+        "tags": ["jazz"],
+        "language_codes": ["eng"],
+        "region": {"country_code": "GB", "subdivision": ""},
+        "geo_lat": null,
+        "geo_long": null,
+        "is_custom": false
+      },
+      "position": "a5",
+      "added_at": "2026-12-28T10:00:00Z"
+    }
+  ],
+  "removed": ["3f2b8c1e-7a54-4d0b-9c66-1e5a2f7d8b90"],
+  "tracks": [
+    {
+      "id": "c0f9a7b2-4e61-5d38-9b17-a2d5e8f36c04",
+      "track": {
+        "station_id": "9d4e6a70-15c8-4b3f-8a2d-6f0b7c91e254",
+        "title": "Blue Train",
+        "raw_title": "John Coltrane - Blue Train",
+        "artist": "John Coltrane",
+        "cover_url": ""
+      },
+      "starred_at": "2026-12-28T10:00:00Z"
+    }
+  ],
+  "removed_tracks": [],
+  "refused": [
+    {
+      "index": 0,
+      "id": "…",
+      "op": "add",
+      "reason": "library_full"
+    }
+  ]
 }</pre>
+<div class="table"><table>
+  <tr><th>Field</th><th>Meaning</th></tr>
+  <tr><td><code>version</code></td><td>Send this as <code>since</code> next time</td></tr>
+  <tr><td><code>full</code></td><td>The answer has the whole library, because <code>since</code> was 0 or the server no longer knows it. Never delete something only because it is missing here</td></tr>
+  <tr><td><code>stations</code>, <code>tracks</code></td><td>New or changed ones, complete with all fields. Save them on the device, replacing its own version</td></tr>
+  <tr><td><code>removed</code>, <code>removed_tracks</code></td><td>IDs to delete from the device. Some may be unknown to it</td></tr>
+  <tr><td><code>refused</code></td><td>Changes that can't be applied. <code>index</code> is the place in <code>changes</code>, counting from 0</td></tr>
+</table></div>
+<p>The answer always has the account's version of everything you sent a change for, in the lists above, even if your change had no effect. Only something refused may be missing. The device keeps its own version of it.</p>
+<h4>Reasons for refusing</h4>
+<div class="table"><table>
+  <tr><th>Reason</th><th>What to do</th></tr>
+  <tr><td><code>invalid</code></td><td>Something in it is missing or not allowed. Don't send it again until it has changed</td></tr>
+  <tr><td><code>library_full</code></td><td>The account is full. Tell the user, and try again after something was removed</td></tr>
+</table></div>
+<p>The other changes in the request are still applied.</p>
+
+<h3 id="build">Build a sync client</h3>
+<h4>What to store</h4>
 <ul>
-  <li>The server decides. Store what it returns, even where it differs from what you sent.</li>
-  <li>With <code>full</code>, the answer is the whole library. Don't delete something from the device because it's missing there.</li>
-  <li>A refused change has the reason <code>invalid</code> or <code>library_full</code>. The others in the batch still apply.</li>
+  <li>The last <code>version</code>, the last <code>batch</code> number, and the account's <code>user.id</code>.</li>
+  <li><strong>The account's copy:</strong> each station and song as the server last sent it, apart from the user's own library. What the user changed is the difference between the two.</li>
+  <li>The request you are sending, until it is answered.</li>
 </ul>
 
-<h3>Changes to stations</h3>
-<div class="table"><table>
-  <tr><th><code>op</code></th><th>Fields</th><th>What it does</th></tr>
-  <tr><td><code>add</code></td><td><code>station</code>, <code>position</code>, <code>added_at</code></td><td>Adds a station. If the account has it already, the account's copy stays</td></tr>
-  <tr><td><code>edit</code></td><td><code>fields</code></td><td>Changes details, each given as <code>{"from": …, "to": …}</code>. Left out if the account no longer has <code>from</code></td></tr>
-  <tr><td><code>move</code></td><td><code>from</code>, <code>to</code></td><td>Changes the position. Left out if the account no longer has <code>from</code></td></tr>
-  <tr><td><code>remove</code></td><td></td><td>Removes the station and its songs</td></tr>
-</table></div>
-<p>A station looks like this. Only <code>name</code> and <code>stream.url</code> are required:</p>
-<pre>{
-  "name": "Night Jazz",
-  "stream": {"url": "…", "url_resolved": "…", "codec": "MP3", "bitrate": 128},
-  "homepage": "…",
-  "favicon": "…",
-  "tags": ["jazz"],
-  "language_codes": ["en"],
-  "region": {"country_code": "GB", "subdivision": "…"},
-  "geo_lat": null,
-  "geo_long": null,
-  "is_custom": false
-}</pre>
-<p><code>geo_lat</code>, <code>geo_long</code> and <code>is_custom</code> can't be edited later. <code>stream</code> and <code>region</code> are each edited as a whole.</p>
-<p>A position is text made of <code>0-9A-Za-z</code>, up to 100 characters, not ending in <code>0</code>. Stations are sorted by it, byte by byte.</p>
+<h4>The first sync after signing in</h4>
+<ol>
+  <li>Send <code>since: 0</code> with no changes. You get the whole account.</li>
+  <li>Save it on the device. For stations that both have, use the account's version.</li>
+  <li>Keep what only the device has, and place those stations after the account's last one. The next sync sends them as <code>add</code> and <code>star</code>.</li>
+</ol>
+<p>Both sides are joined, and nothing is deleted.</p>
 
-<h3>Changes to songs</h3>
+<h4>Every sync after that</h4>
+<ol>
+  <li>Compare the library with the account's copy to get the changes. Put removals first, as they make room in a full account.</li>
+  <li>Take up to 500 changes and the next <code>batch</code> number, and store the request.</li>
+  <li>Send it.</li>
+  <li>Save the answer in the library and the copy, store <code>version</code>, and delete the stored request. Do it all in one database transaction.</li>
+  <li>If the user changed something while you were waiting, keep that. The next sync sends it.</li>
+  <li>If there are more changes, go on with the next 500.</li>
+</ol>
+
+<h4>When something goes wrong</h4>
 <div class="table"><table>
-  <tr><th><code>op</code></th><th>Fields</th><th>What it does</th></tr>
-  <tr><td><code>star</code></td><td><code>track</code>, <code>starred_at</code></td><td>Saves a song</td></tr>
+  <tr><th>What happened</th><th>What to do</th></tr>
+  <tr><td>No answer, or 500</td><td>Send the same request again, with the same <code>batch</code>. It's never applied twice</td></tr>
+  <tr><td>429</td><td>Nothing was applied. Wait for <code>Retry-After</code>, then send the same request again</td></tr>
+  <tr><td>400 or 413</td><td>Nothing was applied. Drop the request and build a new one, smaller after 413</td></tr>
+  <tr><td>401</td><td>Keep everything and ask the user to sign in. If it's the same account, go on where you stopped, but count <code>batch</code> from 1 again, also for a request that wasn't answered. If it's a different one, do a first sync</td></tr>
+  <tr><td><code>full</code> is true, but <code>since</code> wasn't 0</td><td>The server was restored from a backup. Replace the copy with this answer, and send what only the device has as new</td></tr>
+</table></div>
+
+<h4>When to sync</h4>
+<p>We suggest syncing when the app opens, about 10 seconds after a change, when the user leaves the app, and every 15 minutes while it's on the screen.</p>
+
+<h4>When the user signs out</h4>
+<p>Sync a last time, then <a href="#sign-out">sign out</a>. Delete the token, the copy, <code>version</code> and any stored request, but keep the user's stations and songs. The next sign-in is a first sync again.</p>
+
+<h3 id="station-changes">Station changes</h3>
+<p>Each has an <code>op</code> and the station's <code>id</code>, plus these fields:</p>
+<div class="table"><table>
+  <tr><th>Op</th><th>Fields</th><th>What it does</th></tr>
+  <tr><td><code>add</code></td><td><code>station</code>, <code>position</code>, <code>added_at</code></td><td>Adds a station. If the account already has it, the account's version stays</td></tr>
+  <tr><td><code>edit</code></td><td><code>fields</code></td><td>Changes details</td></tr>
+  <tr><td><code>move</code></td><td><code>from</code>, <code>to</code></td><td>Changes the <a href="#positions">position</a></td></tr>
+  <tr><td><code>remove</code></td><td>None</td><td>Removes the station and its saved songs, even if another device just changed it</td></tr>
+</table></div>
+<p>An <code>edit</code>, <code>move</code> or <code>remove</code> of a station that isn't in the account does nothing.</p>
+
+<h4>Add</h4>
+<pre>{
+  "op": "add",
+  "id": "9d4e6a70-15c8-4b3f-8a2d-6f0b7c91e254",
+  "station": {
+    "name": "Night Jazz",
+    "stream": {
+      "url": "https://example.com/jazz.mp3",
+      "url_resolved": "https://cdn.example.com/jazz.mp3",
+      "codec": "MP3",
+      "bitrate": 128
+    },
+    "homepage": "https://example.com",
+    "favicon": "https://example.com/logo.png",
+    "tags": ["jazz", "night"],
+    "language_codes": ["eng"],
+    "region": {"country_code": "GB", "subdivision": "GB-ENG"},
+    "geo_lat": 51.5,
+    "geo_long": -0.12,
+    "is_custom": false
+  },
+  "position": "a5",
+  "added_at": "2026-12-28T10:00:00Z"
+}</pre>
+<p><strong>The ID</strong> has to be the same in every app, or the user gets the station twice. For a station from <a href="https://www.radio-browser.info">Radio Browser</a>, use its <code>stationuuid</code>. For any other, make a random UUID once and keep it.</p>
+<p><strong>Only add what the user added.</strong> An <code>add</code> always counts, even if another device removed the station. So don't send one for a station that is in your copy of the account.</p>
+
+<h4>Edit</h4>
+<pre>{
+  "op": "edit",
+  "id": "9d4e6a70-15c8-4b3f-8a2d-6f0b7c91e254",
+  "fields": {
+    "name": {"from": "Night Jazz", "to": "Late Jazz"},
+    "homepage": {"from": "", "to": "https://example.com"},
+    "region": {
+      "from": {"country_code": "GB", "subdivision": ""},
+      "to": {"country_code": "GB", "subdivision": "GB-ENG"}
+    }
+  }
+}</pre>
+<p>Give the old and new value of each field. If the account no longer has the old one, that field is left out, and the others are still changed.</p>
+<ul>
+  <li>Take <code>from</code> from your copy of the account. It has to match exactly, including the order of lists. An empty value is <code>""</code> or <code>[]</code>, not <code>null</code>.</li>
+  <li><code>stream</code> and <code>region</code> are edited as a whole, with all their parts.</li>
+</ul>
+
+<h4>Move</h4>
+<pre>{
+  "op": "move",
+  "id": "9d4e6a70-15c8-4b3f-8a2d-6f0b7c91e254",
+  "from": "a5",
+  "to": "a2V"
+}</pre>
+<p>If the account no longer has the station at <code>from</code>, the move is left out.</p>
+
+<h4>Remove</h4>
+<pre>{"op": "remove", "id": "9d4e6a70-15c8-4b3f-8a2d-6f0b7c91e254"}</pre>
+<p>The songs come back in <code>removed_tracks</code>, so you don't have to <code>unstar</code> them.</p>
+
+<h3 id="station-fields">Station fields</h3>
+<div class="table"><table>
+  <tr><th>Field</th><th>Meaning</th></tr>
+  <tr><td><code>name</code></td><td>Required</td></tr>
+  <tr><td><code>stream.url</code></td><td>Required. The address of the stream</td></tr>
+  <tr><td><code>stream.url_resolved</code></td><td>The address after playlists and redirects</td></tr>
+  <tr><td><code>stream.codec</code></td><td>Such as <code>MP3</code> or <code>AAC</code></td></tr>
+  <tr><td><code>stream.bitrate</code></td><td>In kbps, a whole number. 0 if not known</td></tr>
+  <tr><td><code>homepage</code></td><td>The station's website</td></tr>
+  <tr><td><code>favicon</code></td><td>The address of its logo</td></tr>
+  <tr><td><code>tags</code></td><td>A list of words</td></tr>
+  <tr><td><code>language_codes</code></td><td>A list of three-letter ISO 639-2/B codes, such as <code>eng</code> or <code>ger</code></td></tr>
+  <tr><td><code>region.country_code</code></td><td>Two-letter ISO 3166-1 code, such as <code>GB</code></td></tr>
+  <tr><td><code>region.subdivision</code></td><td>State or region as an ISO 3166-2 code, such as <code>GB-ENG</code></td></tr>
+  <tr><td><code>geo_lat</code>, <code>geo_long</code></td><td>Where the station is, or <code>null</code>. Can't be edited</td></tr>
+  <tr><td><code>is_custom</code></td><td><code>true</code> if the user made the station, <code>false</code> if it's from Radio Browser. Can't be edited</td></tr>
+</table></div>
+<p>You can leave out what isn't required. It is then stored as <code>""</code>, <code>[]</code>, <code>0</code>, <code>null</code> or <code>false</code>. The server doesn't check that codes and addresses are right, so other apps depend on you to send them this way.</p>
+<p><code>added_at</code> is when the user added the station. It has to be from 1970 to 2099. If you don't know it, send <code>1970-01-01T00:00:00Z</code>.</p>
+
+<h3 id="positions">Positions</h3>
+<p>The user's order is stored as a short text for each station. That way, moving one station changes only that station.</p>
+<ul>
+  <li>Sort stations by position, comparing byte by byte: digits, then capitals, then small letters. If two are the same, sort them by ID.</li>
+  <li>A position uses <code>0-9A-Za-z</code>, has 1 to 100 characters and doesn't end in <code>0</code>. There is then always room for another one before it. If you use a library for this, check that it keeps to that last rule.</li>
+</ul>
+<p>This Python function makes a position between two others. Use <code>""</code> for the start or the end of the list:</p>
+<pre>DIGITS = ("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+          "abcdefghijklmnopqrstuvwxyz")
+
+def between(before, after):
+    if before and not after:  # at the end: one step on
+        for i, c in enumerate(before):
+            if c != "z":
+                return before[:i] + DIGITS[DIGITS.index(c) + 1]
+        return before + "1"
+    result = ""
+    i = 0
+    while True:
+        low = DIGITS.index(before[i]) if i &lt; len(before) else 0
+        high = DIGITS.index(after[i]) if i &lt; len(after) else 62
+        if high - low &gt; 1:
+            return result + DIGITS[(low + high) // 2]
+        result += DIGITS[low]
+        if high &gt; low:
+            after = ""
+        i += 1</pre>
+<div class="table"><table>
+  <tr><th>Call</th><th>Result</th></tr>
+  <tr><td><code>between("", "")</code></td><td><code>V</code></td></tr>
+  <tr><td><code>between("a5", "a6")</code></td><td><code>a5V</code></td></tr>
+  <tr><td><code>between("a5", "")</code></td><td><code>b</code></td></tr>
+  <tr><td><code>between("", "1")</code></td><td><code>0V</code></td></tr>
+</table></div>
+<p><code>before</code> has to sort before <code>after</code>. If two neighbours have the same position, give one of them a new one first. Positions grow when stations are often moved to the same place. Once one has more than 50 characters, give all stations new short ones.</p>
+
+<h3 id="song-changes">Song changes</h3>
+<p>A saved song belongs to the station it was playing on, which doesn't have to be in the library. Each change has an <code>op</code> and the song's <code>id</code>, plus these fields:</p>
+<div class="table"><table>
+  <tr><th>Op</th><th>Fields</th><th>What it does</th></tr>
+  <tr><td><code>star</code></td><td><code>track</code>, <code>starred_at</code></td><td>Saves a song. If the account already has it, only a missing artist or cover is filled in</td></tr>
   <tr><td><code>edit_track</code></td><td><code>track</code></td><td>Corrects the title, and fills in a missing artist or cover</td></tr>
-  <tr><td><code>unstar</code></td><td></td><td>Removes a song</td></tr>
+  <tr><td><code>unstar</code></td><td>None</td><td>Removes a song</td></tr>
 </table></div>
-<pre>{
-  "station_id": "…",
-  "title": "How Deep Is Your Love",
-  "raw_title": "…",
-  "artist": "…",
-  "cover_url": "…"
-}</pre>
+<p>An <code>edit_track</code> or <code>unstar</code> of a song that isn't in the account does nothing.</p>
 
-<h3>Limits</h3>
+<h4>Star</h4>
+<pre>{
+  "op": "star",
+  "id": "05bac8d7-968c-5403-b350-779a88acac0e",
+  "track": {
+    "station_id": "3f2b8c1e-7a54-4d0b-9c66-1e5a2f7d8b90",
+    "title": "Blue Train",
+    "raw_title": "John Coltrane - Blue Train",
+    "artist": "John Coltrane",
+    "cover_url": "https://example.com/cover.jpg"
+  },
+  "starred_at": "2026-12-28T10:00:00Z"
+}</pre>
+<div class="table"><table>
+  <tr><th>Field</th><th>Meaning</th></tr>
+  <tr><td><code>station_id</code></td><td>Required. The ID of the station</td></tr>
+  <tr><td><code>title</code></td><td>Required. The title to show</td></tr>
+  <tr><td><code>raw_title</code></td><td>The title exactly as the station sent it</td></tr>
+  <tr><td><code>artist</code></td><td>The artist, if known</td></tr>
+  <tr><td><code>cover_url</code></td><td>The address of the cover, if known</td></tr>
+</table></div>
+<p><code>starred_at</code> follows the same rule as <code>added_at</code>.</p>
+
+<h4>Edit</h4>
+<pre>{
+  "op": "edit_track",
+  "id": "05bac8d7-968c-5403-b350-779a88acac0e",
+  "track": {"title": "Blue Train (Remastered)"}
+}</pre>
+<p>Send one or more of <code>title</code>, <code>artist</code> and <code>cover_url</code>. The last title to arrive counts. An artist or cover that the account already has stays, and the station and raw title never change.</p>
+
+<h4>Unstar</h4>
+<pre>{"op": "unstar", "id": "05bac8d7-968c-5403-b350-779a88acac0e"}</pre>
+
+<h4>When a song is removed by the server</h4>
+<p>Its ID is then in <code>removed_tracks</code>, even if you just sent it:</p>
 <ul>
-  <li>2,000 stations and 15,000 songs in an account</li>
-  <li>16 KB of text for a station, and 1 KB for a song</li>
-  <li>20 syncs a minute and 120 an hour</li>
+  <li><strong>Same title twice:</strong> an account can't have two songs with the same title on one station, ignoring capitals and spaces around it. The one that had the title first stays.</li>
+  <li><strong>The station was removed:</strong> its songs go with it. This also goes for a song you save before your device knows that another one removed the station.</li>
 </ul>
+
+<h3 id="song-ids">Song IDs</h3>
+<p>Every app has to make the same ID for the same song. It's a version 5 UUID:</p>
+<ul>
+  <li><strong>Namespace:</strong> the station's ID.</li>
+  <li><strong>Name:</strong> <code>raw_title</code>, or <code>title</code> if that is empty, without spaces around it and in lowercase.</li>
+</ul>
+<pre>import uuid
+
+def song_id(station_id, raw_title):
+    name = raw_title.strip().lower()
+    return str(uuid.uuid5(uuid.UUID(station_id), name))
+
+song_id("3f2b8c1e-7a54-4d0b-9c66-1e5a2f7d8b90",
+        "John Coltrane - Blue Train")
+# 05bac8d7-968c-5403-b350-779a88acac0e</pre>
+<p>Make it once, when the user saves the song, and keep it even if the title is corrected later.</p>
+
+<h2 id="limits">Limits</h2>
+<div class="table"><table>
+  <tr><th>What</th><th>Limit</th></tr>
+  <tr><td>Stations in an account</td><td>2,000</td></tr>
+  <tr><td>Saved songs in an account</td><td>15,000</td></tr>
+  <tr><td>Text of one station</td><td>16 KB</td></tr>
+  <tr><td>Text of one song</td><td>1 KB</td></tr>
+  <tr><td>Changes in a sync request</td><td>500</td></tr>
+  <tr><td>Size of a sync request</td><td>2 MB</td></tr>
+  <tr><td>Size of any other request</td><td>16 KB</td></tr>
+  <tr><td>Syncs for each account</td><td>20 a minute, 120 an hour, 4 at once</td></tr>
+  <tr><td>Codes for one address, from one network</td><td>1 a minute, 5 an hour, 10 a day</td></tr>
+  <tr><td>Codes from one network</td><td>20 an hour, 30 a day</td></tr>
+  <tr><td>TV sign-ins started from one network</td><td>20 an hour</td></tr>
+  <tr><td>Wrong TV codes from one device</td><td>10 an hour</td></tr>
+</table></div>
+<p>A station or song over its size is refused as <code>invalid</code>, so don't put pictures into <code>favicon</code> or <code>cover_url</code>, only addresses. Over any limit on how often, you get 429. There are a few more of these against abuse, so always follow <code>Retry-After</code>.</p>
+
+<h2 id="health">Server status</h2>
+<p class="route"><code>GET /health</code></p>
+<h4>Response</h4>
+<pre>{"status": "ok"}</pre>
+</div>
+</div>
 {{end}}

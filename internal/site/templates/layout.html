@@ -4,11 +4,17 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{template "title" .}}</title>
-<link rel="icon" href="/static/icon.png">
 <link rel="stylesheet" href="/static/site.css">
 </head>
 <body>
-<header><a class="home" href="/"><img src="/static/icon.png" alt="">Radio Cloud</a></header>
+<header>
+  <a class="home" href="/">Radio Cloud</a>
+  <nav>
+    <a href="/device">Sign in a TV</a>
+    <a href="/docs">Docs</a>
+    <a href="/privacy">Privacy</a>
+  </nav>
+</header>
 <main>
 {{template "content" .}}
 </main>
@@ -16,8 +22,7 @@
   <a href="/privacy">Privacy</a>
   <a href="/delete-account">Delete account</a>
   <a href="/docs">API docs</a>
-  <a href="https://github.com/armanmaurya/InternetRadio">App source code</a>
-  <a href="mailto:privacy@radiocloudnetwork.com">Contact</a>
+  <a href="mailto:mauryaarman5@gmail.com">Contact</a>
 </footer>
 </body>
 </html>

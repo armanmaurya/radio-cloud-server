@@ -76,7 +76,7 @@ func (m *Resend) SendCode(ctx context.Context, to, code string, validFor time.Du
 	}
 	req.Header.Set("Authorization", "Bearer "+m.apiKey)
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "InternetRadio-cloud") // required by Resend
+	req.Header.Set("User-Agent", "radio-cloud-server") // required by Resend
 
 	resp, err := m.client.Do(req)
 	if err != nil {

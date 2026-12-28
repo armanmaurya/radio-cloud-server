@@ -45,11 +45,9 @@ func Register(mux *http.ServeMux, accounts *auth.Service, clientIP func(*http.Re
 	}
 	mux.HandleFunc("POST /delete-account", h.form(h.sendCode))
 	mux.HandleFunc("POST /delete-account/confirm", h.form(h.deleteAccount))
-	for _, name := range []string{"site.css", "icon.png"} {
-		mux.HandleFunc("GET /static/"+name, func(w http.ResponseWriter, r *http.Request) {
-			http.ServeFileFS(w, r, files, "static/"+name)
-		})
-	}
+	mux.HandleFunc("GET /static/site.css", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFileFS(w, r, files, "static/site.css")
+	})
 }
 
 // page is what every template gets.

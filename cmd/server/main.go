@@ -1,4 +1,4 @@
-// Command server is the InternetRadio Cloud backend.
+// Command server is the Radio Cloud backend.
 //
 //	server          run the API
 //	server migrate  apply database migrations and exit

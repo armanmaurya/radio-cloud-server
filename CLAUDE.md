@@ -1,9 +1,10 @@
-# InternetRadio Cloud
+# Radio Cloud
 
-Go backend for the InternetRadio Android app: station library backup and sync across devices.
+A backend service, in Go, that syncs radio stations and saved songs across devices. It is its own product, not part of an app.
+Internet Radio (Android) is its first client, and other apps may follow. Public pages, emails and docs must not present the service as part of that app, or use the app's logo.
 
 **Read `docs/design.md` before doing any work.** It holds the decisions, the step 1 design and the later steps.
-The Android app is in the sibling folder `../InternetRadio`.
+The Internet Radio app is in the sibling folder `../InternetRadio`.
 
 ## Working agreements
 

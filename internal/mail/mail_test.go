@@ -51,7 +51,7 @@ func TestResendRequest(t *testing.T) {
 	for header, want := range map[string]string{
 		"Authorization": "Bearer re_secret",
 		"Content-Type":  "application/json",
-		"User-Agent":    "InternetRadio-cloud", // Resend rejects requests without one
+		"User-Agent":    "radio-cloud-server", // Resend rejects requests without one
 	} {
 		if v := got.Header.Get(header); v != want {
 			t.Errorf("%s = %q, want %q", header, v, want)

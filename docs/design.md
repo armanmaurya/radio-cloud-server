@@ -1,4 +1,4 @@
-# InternetRadio Cloud: design
+# Radio Cloud: design
 
 Date: 2026-12-23
 Status: steps 1 and 2, the admin pages and the server side of step 4 (TV sign-in) are built. Step 3 is in progress in the app. Step 5 has not been started.
@@ -12,6 +12,7 @@ Assumed reason: people use the app on both phone and TV, or switch phones, and t
 
 ## Decided
 
+- Radio Cloud is its own service. The Internet Radio app is its first client, and other apps may use it later.
 - The server is written in plain Go, in this separate repo.
 - Stations and saved songs. Nothing else is synced for now.
 - Sign-in is by emailed one-time code only. No passwords, no social sign-in.
@@ -426,11 +427,11 @@ One version counter covers stations and songs. That needs no second `since`, and
 
 Everything is served from one address, `radiocloudnetwork.com` (decided): the API under `/v1`, `/device`, `/admin`, and public pages for people. Until the domain is moved, the server still runs on `api.radiocloudnetwork.com`.
 
-- `/`: what Radio Cloud is, how to set it up, common questions, and links to the app and the TV sign-in page.
-- `/privacy`: the privacy policy for the app and the service. It must be changed along with what is stored, who hosts it, or what the app connects to.
-- `/delete-account`: deletes an account without the app, as Google Play requires. It emails a code by the usual rules and limits, and the right code deletes the account. Asking for a code looks the same whether or not there is an account. An account is never created here. Forms from other sites are refused by their `Origin`.
+- `/`: a short page about the service, with a list of the apps that work with it.
+- `/privacy`: the privacy policy for the service only; each app needs its own. It must be changed along with what is stored or who hosts it.
+- `/delete-account`: deletes an account without an app, as Google Play requires. It emails a code by the usual rules and limits, and the right code deletes the account. Asking for a code looks the same whether or not there is an account. An account is never created here. Forms from other sites are refused by their `Origin`.
 - `/docs`: the API reference, for developers. A test fails if a `/v1` route is missing from it.
 
 The pages are in `internal/site`, server-rendered with `html/template` and `embed` like the others, with a strict CSP, no JavaScript and no new dependencies. Any other unknown address still gets the JSON 404.
 
-They are plain on purpose (decided): black on white, or white on black in dark mode, system fonts, and no colour but the app's icon. The TV sign-in page has the same look.
+They are plain on purpose (decided): black on white, or white on black in dark mode, system fonts, no colours and no logo. The app's icon is not used, as Radio Cloud is its own service. The TV sign-in page has the same look.
