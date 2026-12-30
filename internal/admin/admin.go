@@ -49,19 +49,25 @@ type Options struct {
 	Secure   bool
 	ClientIP func(*http.Request) netip.Addr
 	Log      *slog.Logger
+	// EmailProvider and EmailDailyLimit are shown on the dashboard's email
+	// quota section. Leave EmailDailyLimit zero to hide the limit bar.
+	EmailProvider   string
+	EmailDailyLimit int
 }
 
 // Handler serves everything under /admin/.
 type Handler struct {
-	db       *pgxpool.Pool
-	auth     *auth.Service
-	admins   []string
-	password string
-	secure   bool
-	clientIP func(*http.Request) netip.Addr
-	log      *slog.Logger
-	pages    map[string]*template.Template
-	mux      *http.ServeMux
+	db              *pgxpool.Pool
+	auth            *auth.Service
+	admins          []string
+	password        string
+	secure          bool
+	clientIP        func(*http.Request) netip.Addr
+	log             *slog.Logger
+	emailProvider   string
+	emailDailyLimit int
+	pages           map[string]*template.Template
+	mux             *http.ServeMux
 }
 
 // New returns the admin pages, or nil if there are no admins.
@@ -70,9 +76,10 @@ func New(o Options) *Handler {
 		return nil
 	}
 	h := &Handler{db: o.DB, auth: o.Auth, admins: o.Admins, password: o.Password, secure: o.Secure, clientIP: o.ClientIP, log: o.Log,
+		emailProvider: o.EmailProvider, emailDailyLimit: o.EmailDailyLimit,
 		pages: map[string]*template.Template{}}
 	funcs := template.FuncMap{"when": when, "add": func(a, b int) int { return a + b }}
-	for _, page := range []string{"login", "code", "users", "user", "stations", "allstations", "station", "audit", "error"} {
+	for _, page := range []string{"dashboard", "login", "code", "users", "user", "stations", "allstations", "station", "audit", "error"} {
 		h.pages[page] = template.Must(template.New("").Funcs(funcs).
 			ParseFS(files, "templates/layout.html", "templates/"+page+".html"))
 	}
@@ -80,9 +87,7 @@ func New(o Options) *Handler {
 	static, _ := fs.Sub(files, "static")
 	m := http.NewServeMux()
 	m.Handle("GET /admin/static/", http.StripPrefix("/admin/static/", http.FileServerFS(static)))
-	m.HandleFunc("GET /admin/{$}", func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
-	})
+	m.HandleFunc("GET /admin/{$}", h.signedIn(h.dashboard))
 	m.HandleFunc("GET /admin/login", h.loginPage)
 	m.HandleFunc("POST /admin/login", h.requestCode)
 	m.HandleFunc("POST /admin/login/verify", h.verify)
@@ -195,7 +200,7 @@ func (h *Handler) setCookie(w http.ResponseWriter, value string, maxAge int) {
 
 func (h *Handler) loginPage(w http.ResponseWriter, r *http.Request) {
 	if _, err := h.current(r); err == nil {
-		http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
+		http.Redirect(w, r, "/admin/", http.StatusSeeOther)
 		return
 	}
 	h.renderLogin(w, http.StatusOK, "")
@@ -305,7 +310,39 @@ func (h *Handler) verify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.setCookie(w, token, int(sessionLifetime.Seconds()))
-	http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
+	http.Redirect(w, r, "/admin/", http.StatusSeeOther)
+}
+
+func (h *Handler) dashboard(w http.ResponseWriter, r *http.Request, a admin) {
+	stats, err := h.dashboardStats(r.Context())
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	days, err := h.signups(r.Context())
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	entries, more, err := h.listAudit(r.Context(), 0)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	const recentLimit = 10
+	recentMore := more || len(entries) > recentLimit
+	entries = entries[:min(len(entries), recentLimit)]
+	h.render(w, http.StatusOK, "dashboard", page{Admin: a.email, CSRF: a.csrf, Nav: "dashboard",
+		Data: map[string]any{
+			"Stats":           stats,
+			"Warnings":        warnings(stats, h.emailDailyLimit),
+			"Signups":         newChart(days),
+			"EmailsToday":     stats.EmailsTodayApp + stats.EmailsTodayAdmin,
+			"EmailProvider":   h.emailProvider,
+			"EmailDailyLimit": h.emailDailyLimit,
+			"Entries":         entries,
+			"More":            recentMore,
+		}})
 }
 
 func (h *Handler) logout(w http.ResponseWriter, r *http.Request, a admin) {

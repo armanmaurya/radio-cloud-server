@@ -1,0 +1,98 @@
+{{define "title"}}Dashboard{{end}}
+{{define "content"}}
+{{$s := .Data.Stats}}
+<h1>Dashboard</h1>
+<p class="muted">Aggregate counts only. Viewing a user's stations or a station's users is recorded in the audit log.</p>
+
+{{range .Data.Warnings}}<p class="warning"><strong>Warning:</strong> {{.}}</p>
+{{end}}
+<section class="cards" aria-label="Overview">
+  <div class="card">
+    <div class="card-label">Users</div>
+    <div class="card-value">{{$s.Users}}</div>
+    <div class="card-sub">{{$s.NewUsers7d}} new, {{$s.ActiveUsers7d}} active in 7 days</div>
+    <div class="card-link"><a href="/admin/users">View users</a></div>
+  </div>
+  <div class="card">
+    <div class="card-label">Active sessions</div>
+    <div class="card-value">{{$s.ActiveSessions}}</div>
+    <div class="card-sub">Signed-in devices</div>
+  </div>
+  <div class="card">
+    <div class="card-label">Stations</div>
+    <div class="card-value">{{$s.ActiveStations}}</div>
+    <div class="card-sub">{{$s.DistinctStations}} distinct, {{$s.RemovedStations}} removed</div>
+    <div class="card-link"><a href="/admin/stations">View stations</a></div>
+  </div>
+  <div class="card">
+    <div class="card-label">Saved songs</div>
+    <div class="card-value">{{$s.ActiveSongs}}</div>
+    <div class="card-sub">{{$s.RemovedSongs}} removed</div>
+  </div>
+</section>
+
+<h2>Sign-ups, last 30 days</h2>
+{{with .Data.Signups}}
+{{if .Total}}
+<section class="chart" aria-label="Sign-ups">
+  <p class="card-sub">{{.Total}} in total, at most {{.Max}} in one day. Days are in UTC. Accounts deleted since are not counted.</p>
+  {{$c := .}}
+  <svg viewBox="0 0 {{.Width}} {{.Height}}" role="img" aria-label="Sign-ups per day. The numbers are in the table below.">
+    {{range .Bars}}
+    <g><title>{{.Label}}: {{.Count}}</title><rect class="slot" x="{{.Slot}}" y="0" width="{{$c.SlotWidth}}" height="{{$c.Height}}"/>{{if .Path}}<path class="bar" d="{{.Path}}"/>{{end}}</g>
+    {{end}}
+    <line class="axis" x1="0" y1="{{.Height}}" x2="{{.Width}}" y2="{{.Height}}"/>
+  </svg>
+  <div class="chart-ends card-sub" aria-hidden="true"><span>{{(index .Bars 0).Label}}</span><span>Today</span></div>
+  <details>
+    <summary>Show as a table</summary>
+    <table>
+      <thead><tr><th>Day</th><th class="num">Sign-ups</th></tr></thead>
+      <tbody>
+      {{range .Bars}}
+      <tr><td>{{.Label}}</td><td class="num">{{.Count}}</td></tr>
+      {{end}}
+      </tbody>
+    </table>
+  </details>
+</section>
+{{else}}
+<p>No sign-ups in the last 30 days.</p>
+{{end}}
+{{end}}
+
+<h2>Email quota (UTC today)</h2>
+<section class="quota" aria-label="Email quota">
+  <div class="quota-head">
+    <span class="quota-value">{{.Data.EmailsToday}}{{if gt .Data.EmailDailyLimit 0}} of {{.Data.EmailDailyLimit}}{{end}}</span>
+    {{if .Data.EmailProvider}}<span class="tag">{{.Data.EmailProvider}}</span>{{end}}
+  </div>
+  {{if gt .Data.EmailDailyLimit 0}}
+  <meter min="0" max="{{.Data.EmailDailyLimit}}" value="{{.Data.EmailsToday}}">{{.Data.EmailsToday}} of {{.Data.EmailDailyLimit}}</meter>
+  {{end}}
+  <p class="card-sub">{{$s.EmailsTodayApp}} app, {{$s.EmailsTodayAdmin}} admin · {{$s.OTPAwayMisses1h}} wrong emailed-code attempts from other networks in the last hour. Failed sends still count toward the limit.</p>
+</section>
+
+<h2>Recent audit log</h2>
+{{$more := .Data.More}}
+{{with .Data.Entries}}
+<table>
+  <thead><tr><th>When</th><th>Admin</th><th>Action</th><th>User</th><th>Detail</th><th>IP</th></tr></thead>
+  <tbody>
+  {{range .}}
+  <tr>
+    <td>{{when .At}}</td>
+    <td>{{.AdminEmail}}</td>
+    <td>{{.Action}}</td>
+    <td>{{.TargetEmail}}</td>
+    <td>{{.Detail}}</td>
+    <td>{{with .IP}}{{.}}{{end}}</td>
+  </tr>
+  {{end}}
+  </tbody>
+</table>
+<p class="more"><a href="/admin/audit">{{if $more}}View full audit log{{else}}Open audit log{{end}}</a></p>
+{{else}}
+<p>Nothing yet.</p>
+{{end}}
+{{end}}

@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -70,8 +71,10 @@ func setup(t *testing.T, secure bool) *fixture {
 
 func (f *fixture) handler(admins []string, secure bool) *Handler {
 	return New(Options{DB: f.pool, Auth: f.auth, Admins: admins, Password: password, Secure: secure,
-		ClientIP: func(*http.Request) netip.Addr { return netip.MustParseAddr("198.51.100.4") },
-		Log:      slog.New(slog.DiscardHandler)})
+		ClientIP:        func(*http.Request) netip.Addr { return netip.MustParseAddr("198.51.100.4") },
+		Log:             slog.New(slog.DiscardHandler),
+		EmailProvider:   "resend",
+		EmailDailyLimit: 90})
 }
 
 // do sends a request with the fixture's cookie. A non-nil form is posted.
@@ -141,7 +144,7 @@ func (f *fixture) signIn() {
 	f.t.Helper()
 	_, pass := f.ask(boss, password)
 	res := f.enter(boss, pass, f.mail.code(boss))
-	if res.StatusCode != http.StatusSeeOther || res.Header.Get("Location") != "/admin/users" {
+	if res.StatusCode != http.StatusSeeOther || res.Header.Get("Location") != "/admin/" {
 		f.t.Fatalf("verify = %d %s", res.StatusCode, res.Header.Get("Location"))
 	}
 	for _, c := range res.Cookies() {
@@ -252,7 +255,7 @@ func TestSignIn(t *testing.T) {
 	if !strings.Contains(f.page("GET", "/admin/users", nil, 200), boss) {
 		t.Error("users page does not show who is signed in")
 	}
-	if loc := f.do("GET", "/admin/login", nil).Header.Get("Location"); loc != "/admin/users" {
+	if loc := f.do("GET", "/admin/login", nil).Header.Get("Location"); loc != "/admin/" {
 		t.Errorf("login page when signed in redirects to %q", loc)
 	}
 }
@@ -707,4 +710,240 @@ func TestAllStations(t *testing.T) {
 	}
 	f.page("GET", "/admin/stations/"+gone, nil, 404)
 	f.page("GET", "/admin/stations/nonsense", nil, 404)
+}
+
+func TestDashboard(t *testing.T) {
+	f := setup(t, true)
+
+	// Signed-out visitors are sent to sign in.
+	res := f.do("GET", "/admin/", nil)
+	if res.StatusCode != http.StatusSeeOther || res.Header.Get("Location") != "/admin/login" {
+		t.Fatalf("signed out /admin/ = %d %s", res.StatusCode, res.Header.Get("Location"))
+	}
+
+	ctx := t.Context()
+	a := f.appUser(alice, "Phone")
+	b := f.appUser("bob@example.com", "TV")
+
+	// Give Alice an extra active station and a removed station.
+	const extra = "aaaaaaaa-1111-4111-8111-111111111111"
+	const removedStation = "dddddddd-3333-4333-8333-333333333333"
+	f.addStations(a, 2, [3]string{extra, "Extra", "add"}, [3]string{removedStation, "Gone", "add"})
+	f.addStations(a, 3, [3]string{removedStation, "Gone", "remove"})
+
+	// Age Bob's account and expire Bob's session so only Alice counts as new/active in 7 days.
+	if _, err := f.pool.Exec(ctx, `UPDATE users SET created_at = now() - interval '10 days' WHERE id = $1`, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.pool.Exec(ctx, `UPDATE sessions SET expires_at = now() - interval '1 hour', last_used_at = now() - interval '10 days' WHERE user_id = $1`, b.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Insert two active saved songs and one removed saved song.
+	if _, err := f.pool.Exec(ctx, `INSERT INTO starred_tracks (version, starred_at, removed_at, user_id, track_id, station_id, title, raw_title, artist, cover_url) VALUES
+		(1, now(), NULL, $1, '11111111-1111-4111-8111-000000000001', $3, 'Song A', 'Song A', '', ''),
+		(2, now(), NULL, $2, '11111111-1111-4111-8111-000000000002', $3, 'Song B', 'Song B', '', ''),
+		(3, now(), now(), $1, '11111111-1111-4111-8111-000000000003', NULL, '', '', '', '')`,
+		a.ID, b.ID, extra); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add 12 audit rows so the dashboard caps the recent table at 10.
+	for i := range 12 {
+		if _, err := f.pool.Exec(ctx, `INSERT INTO admin_audit (admin_email, action, detail) VALUES ($1, 'test_event', $2)`,
+			boss, "entry-"+strings.Repeat("x", i+1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	f.signIn()
+
+	// Replace existing OTP rows so the UTC-day counts are deterministic even near midnight.
+	if _, err := f.pool.Exec(ctx, `DELETE FROM otps`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.pool.Exec(ctx, `WITH today AS (SELECT date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS start)
+		INSERT INTO otps (email, code_hash, request_ip, expires_at, created_at)
+		SELECT v.email, decode(repeat('00', 32), 'hex'), '198.51.100.4', now() + interval '10 minutes', today.start + v.off
+		FROM today, (VALUES
+			('alice@example.com', interval '1 minute'),
+			('bob@example.com', interval '2 minutes'),
+			('deleted-123', interval '3 minutes'),
+			('admin:boss@example.com', interval '4 minutes'),
+			('yesterday@example.com', interval '-1 second')
+		) AS v(email, off)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.pool.Exec(ctx, `INSERT INTO device_code_misses (subject, created_at) VALUES
+		('otp:1', now()),
+		('otp:2', now()),
+		('ip:198.51.100.4', now()),
+		('otp:old', now() - interval '2 hours')`); err != nil {
+		t.Fatal(err)
+	}
+
+	body := f.page("GET", "/admin/", nil, 200)
+	for _, want := range []string{
+		`<a href="/admin/" aria-current="page">Dashboard</a>`,
+		`<div class="card-label">Users</div>`,
+		`<div class="card-value">2</div>`,
+		`1 new, 1 active in 7 days`,
+		`<div class="card-label">Active sessions</div>`,
+		`<div class="card-value">1</div>`,
+		`<div class="card-label">Stations</div>`,
+		`<div class="card-value">3</div>`,
+		`2 distinct, 1 removed`,
+		`<div class="card-label">Saved songs</div>`,
+		`1 removed`,
+		`Email quota (UTC today)`,
+		`<span class="quota-value">4 of 90</span>`,
+		`<span class="tag">resend</span>`,
+		`<meter min="0" max="90" value="4">4 of 90</meter>`,
+		`3 app, 1 admin · 2 wrong emailed-code attempts from other networks in the last hour.`,
+		`View full audit log`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("dashboard lacks %q:\n%s", want, body)
+		}
+	}
+	_, recent, _ := strings.Cut(body, "<h2>Recent audit log</h2>")
+	if n := strings.Count(recent, "<tr>"); n != 11 { // 1 header + 10 recent entries
+		t.Errorf("expected 10 recent audit rows, got %d tr tags", n)
+	}
+	if strings.Contains(body, alice) || strings.Contains(body, "radio.test") {
+		t.Error("dashboard must show aggregate counts only, not user emails or stream URLs")
+	}
+	if f.count(`SELECT count(*) FROM admin_audit WHERE action LIKE 'view%'`) != 0 {
+		t.Error("viewing the dashboard must not record a library view")
+	}
+
+	// Without a limit configured, the meter and "of 0" text are omitted.
+	f.h.emailDailyLimit = 0
+	noLimit := f.page("GET", "/admin/", nil, 200)
+	if strings.Contains(noLimit, "<meter") || strings.Contains(noLimit, " of 0") {
+		t.Errorf("expected no meter when limit is 0:\n%s", noLimit)
+	}
+}
+
+func TestDashboardSignups(t *testing.T) {
+	f := setup(t, true)
+	f.signIn()
+
+	// With no users there is nothing to draw.
+	body := f.page("GET", "/admin/", nil, 200)
+	if !strings.Contains(body, "No sign-ups in the last 30 days.") || strings.Contains(body, "<svg") {
+		t.Errorf("dashboard without users should say so and draw no chart:\n%s", body)
+	}
+
+	// Days start at midnight UTC. Today and the 29 days before it count.
+	if _, err := f.pool.Exec(t.Context(), `WITH today AS (SELECT date_trunc('day', now() AT TIME ZONE 'UTC') AS start)
+		INSERT INTO users (email, created_at)
+		SELECT v.email, (today.start + v.off) AT TIME ZONE 'UTC'
+		FROM today, (VALUES
+			('today@example.com', interval '0'),
+			('yesterday@example.com', interval '-1 second'),
+			('yesterday2@example.com', interval '-1 day'),
+			('first@example.com', interval '-29 days'),
+			('too-old@example.com', interval '-29 days -1 second')
+		) AS v(email, off)`); err != nil {
+		t.Fatal(err)
+	}
+	days, err := f.h.signups(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(days) != 30 {
+		t.Fatalf("got %d days, want 30", len(days))
+	}
+	for i, d := range days {
+		want := map[int]int{0: 1, 28: 2, 29: 1}[i]
+		if d.Count != want {
+			t.Errorf("day %d (%s) = %d, want %d", i, d.Label(), d.Count, want)
+		}
+		if i > 0 && !d.Day.Equal(days[i-1].Day.AddDate(0, 0, 1)) {
+			t.Errorf("day %d is %s, after %s", i, d.Label(), days[i-1].Label())
+		}
+	}
+
+	body = f.page("GET", "/admin/", nil, 200)
+	for _, want := range []string{
+		"4 in total, at most 2 in one day.",
+		"<title>" + days[28].Label() + ": 2</title>",
+		"<title>" + days[1].Label() + ": 0</title>",
+		"<td>" + days[28].Label() + `</td><td class="num">2</td>`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("dashboard lacks %q", want)
+		}
+	}
+	if n := strings.Count(body, `class="bar"`); n != 3 {
+		t.Errorf("got %d bars, want one for each of the 3 days with sign-ups", n)
+	}
+	// The Content-Security-Policy blocks these.
+	if strings.Contains(body, "style=") || strings.Contains(body, "<script") {
+		t.Error("dashboard has inline styles or scripts")
+	}
+}
+
+func TestNewChart(t *testing.T) {
+	c := newChart([]dayCount{{Count: 0}, {Count: 1}, {Count: 4}})
+	if c.Total != 5 || c.Max != 4 {
+		t.Errorf("total %d, max %d, want 5 and 4", c.Total, c.Max)
+	}
+	var heights []int
+	for _, b := range c.Bars {
+		heights = append(heights, b.Height)
+	}
+	if want := []int{0, 28, 112}; !slices.Equal(heights, want) {
+		t.Errorf("heights = %v, want %v", heights, want)
+	}
+	// A small day next to a very large one must still be visible.
+	if c := newChart([]dayCount{{Count: 1}, {Count: 1000}}); c.Bars[0].Height < 2 {
+		t.Errorf("a day with one sign-up is %d high", c.Bars[0].Height)
+	}
+}
+
+func TestDashboardWarnings(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		app, admin, limit int
+		misses            int
+		want              []string // a part of each warning, in order
+	}{
+		{"quiet", 71, 0, 90, 19, nil},
+		{"80 percent", 70, 2, 90, 0, []string{"72 of 90"}},
+		{"one below the limit", 89, 0, 90, 0, []string{"89 of 90"}},
+		{"limit reached", 90, 0, 90, 0, []string{"limit is reached"}},
+		{"over the limit", 90, 3, 90, 0, []string{"limit is reached"}},
+		{"no limit set", 500, 0, 0, 0, nil},
+		{"wrong codes", 0, 0, 90, 20, []string{"20 wrong"}},
+		{"both", 90, 0, 90, 25, []string{"limit is reached", "25 wrong"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := warnings(dashboardStats{EmailsTodayApp: tc.app, EmailsTodayAdmin: tc.admin, OTPAwayMisses1h: tc.misses}, tc.limit)
+			if len(got) != len(tc.want) {
+				t.Fatalf("warnings = %q, want %d", got, len(tc.want))
+			}
+			for i, want := range tc.want {
+				if !strings.Contains(got[i], want) {
+					t.Errorf("warning %d = %q, want it to have %q", i, got[i], want)
+				}
+			}
+		})
+	}
+}
+
+func TestDashboardShowsWarnings(t *testing.T) {
+	f := setup(t, true)
+	f.signIn()
+	if body := f.page("GET", "/admin/", nil, 200); strings.Contains(body, `class="warning"`) {
+		t.Errorf("a quiet dashboard has a warning:\n%s", body)
+	}
+	if _, err := f.pool.Exec(t.Context(), `INSERT INTO device_code_misses (subject)
+		SELECT 'otp:' || n FROM generate_series(1, 20) n`); err != nil {
+		t.Fatal(err)
+	}
+	if body := f.page("GET", "/admin/", nil, 200); strings.Count(body, `class="warning"`) != 1 {
+		t.Errorf("want one warning:\n%s", body)
+	}
 }

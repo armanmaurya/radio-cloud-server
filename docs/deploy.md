@@ -36,7 +36,7 @@ Cloud Run > Deploy container > **Service**.
    | Name | Value |
    |---|---|
    | `APP_ENV` | `production` |
-   | `PUBLIC_BASE_URL` | `https://api.radiocloudnetwork.com` |
+   | `PUBLIC_BASE_URL` | `https://radiocloudnetwork.com` |
    | `EMAIL_PROVIDER` | `brevo` |
    | `EMAIL_FROM` | `Radio Cloud <noreply@radiocloudnetwork.com>` |
    | `ADMIN_EMAILS` | your admin address(es), comma-separated |
@@ -65,19 +65,19 @@ Cloud Run > Jobs > Create job:
 
 ## 5. The domain
 
-The app and the TV sign-in QR codes use `https://api.radiocloudnetwork.com`.
+The app and the TV sign-in QR codes use `https://radiocloudnetwork.com`.
 
 **If the region supports Cloud Run domain mappings** (Cloud Run > Manage custom domains lists the ones that do):
 
-1. Add mapping: service `radio-cloud`, domain `api.radiocloudnetwork.com`. Verify the domain in Google Search Console when asked.
-2. In Cloudflare DNS, add the record Google shows (a `CNAME` from `api` to `ghs.googlehosted.com`), with the proxy **off** (grey cloud). Google issues the certificate itself, which can take up to an hour.
+1. Add mapping: service `radio-cloud`, domain `radiocloudnetwork.com`. Verify the domain in Google Search Console when asked.
+2. In Cloudflare DNS, add the 8 records Google shows (4 `A` and 4 `AAAA`, all with the name `@`), with the proxy **off** (grey cloud). Google issues the certificate itself. That usually takes under an hour, but can take a day, and HTTPS fails until then. So when moving to another domain, keep the old mapping until the new one works.
 
 **If it does not:** put a Google load balancer in front (it costs a monthly fee), or use Cloudflare's proxy in front of the `run.app` address. Either way, ask first: each adds a proxy, and `TRUSTED_PROXY_HOPS` must then be checked again.
 
 ## 6. Checks
 
-1. `https://api.radiocloudnetwork.com/health` returns `{"status":"ok"}`.
-2. Sign in to `https://api.radiocloudnetwork.com/admin` with an address from `ADMIN_EMAILS` and the admin password. The code should arrive by email.
+1. `https://radiocloudnetwork.com/health` returns `{"status":"ok"}`.
+2. Sign in to `https://radiocloudnetwork.com/admin` with an address from `ADMIN_EMAILS` and the admin password. The code should arrive by email.
 3. **`TRUSTED_PROXY_HOPS`:** open the Audit log page. The IP on your `sign_in` entry must be your own public IP (search "what is my IP"). If it is a Google address (such as `169.254.…`) or someone else's, the setting is wrong, and IP rate limits will either lump all users together or let clients fake their address. Tell Claude what you see.
 4. In the app, sign in and sync. On a TV, try the QR sign-in.
 

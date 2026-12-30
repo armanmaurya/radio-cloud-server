@@ -71,8 +71,8 @@ func run(args []string) error {
 	default:
 		mailer = mail.NewResend(cfg.ResendAPIKey, cfg.EmailFrom)
 	}
-	slog.Info("email", "provider", cmp.Or(map[bool]string{true: "terminal"}[cfg.PrintEmails], cfg.EmailProvider),
-		"daily_limit", cfg.EmailDailyLimit)
+	emailProvider := cmp.Or(map[bool]string{true: "terminal"}[cfg.PrintEmails], cfg.EmailProvider)
+	slog.Info("email", "provider", emailProvider, "daily_limit", cfg.EmailDailyLimit)
 	service := auth.NewService(pool, mailer, cfg.OTPSecret, cfg.EmailDailyLimit)
 	if cfg.DevSigninCode != "" {
 		service.AllowDevCode(cfg.DevSigninCode)
@@ -82,13 +82,15 @@ func run(args []string) error {
 	clientIP := func(r *http.Request) netip.Addr { return httpapi.ClientIP(r, cfg.TrustedProxyHops) }
 	var adminPages http.Handler
 	if h := admin.New(admin.Options{
-		DB:       pool,
-		Auth:     service,
-		Admins:   cfg.AdminEmails,
-		Password: cfg.AdminPassword,
-		Secure:   cfg.Env != config.Development,
-		ClientIP: clientIP,
-		Log:      slog.Default(),
+		DB:              pool,
+		Auth:            service,
+		Admins:          cfg.AdminEmails,
+		Password:        cfg.AdminPassword,
+		Secure:          cfg.Env != config.Development,
+		ClientIP:        clientIP,
+		Log:             slog.Default(),
+		EmailProvider:   emailProvider,
+		EmailDailyLimit: cfg.EmailDailyLimit,
 	}); h != nil {
 		adminPages = h
 		slog.Info("admin pages enabled", "admins", len(cfg.AdminEmails))

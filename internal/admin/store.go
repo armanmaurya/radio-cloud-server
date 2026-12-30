@@ -70,6 +70,48 @@ type holder struct {
 	AddedAt time.Time
 }
 
+type dashboardStats struct {
+	Users            int
+	NewUsers7d       int
+	ActiveUsers7d    int
+	ActiveSessions   int
+	ActiveStations   int
+	DistinctStations int
+	RemovedStations  int
+	ActiveSongs      int
+	RemovedSongs     int
+	EmailsTodayApp   int
+	EmailsTodayAdmin int
+	OTPAwayMisses1h  int
+}
+
+// dashboardStats returns aggregate counts for the dashboard page.
+func (h *Handler) dashboardStats(ctx context.Context) (dashboardStats, error) {
+	var s dashboardStats
+	err := h.db.QueryRow(ctx, `WITH today AS (SELECT date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS start)
+		SELECT
+			(SELECT count(*) FROM users)::int,
+			(SELECT count(*) FROM users WHERE created_at >= now() - interval '7 days')::int,
+			(SELECT count(DISTINCT user_id) FROM sessions WHERE expires_at > now() AND last_used_at >= now() - interval '7 days')::int,
+			(SELECT count(*) FROM sessions WHERE expires_at > now())::int,
+			(SELECT count(*) FROM stations WHERE removed_at IS NULL)::int,
+			(SELECT count(DISTINCT station_id) FROM stations WHERE removed_at IS NULL)::int,
+			(SELECT count(*) FROM stations WHERE removed_at IS NOT NULL)::int,
+			(SELECT count(*) FROM starred_tracks WHERE removed_at IS NULL)::int,
+			(SELECT count(*) FROM starred_tracks WHERE removed_at IS NOT NULL)::int,
+			(SELECT count(*) FROM otps, today WHERE created_at >= today.start AND email NOT LIKE 'admin:%')::int,
+			(SELECT count(*) FROM otps, today WHERE created_at >= today.start AND email LIKE 'admin:%')::int,
+			(SELECT count(*) FROM device_code_misses WHERE created_at >= now() - interval '1 hour' AND subject LIKE 'otp:%')::int`).
+		Scan(&s.Users, &s.NewUsers7d, &s.ActiveUsers7d, &s.ActiveSessions,
+			&s.ActiveStations, &s.DistinctStations, &s.RemovedStations,
+			&s.ActiveSongs, &s.RemovedSongs,
+			&s.EmailsTodayApp, &s.EmailsTodayAdmin, &s.OTPAwayMisses1h)
+	if err != nil {
+		return dashboardStats{}, fmt.Errorf("load dashboard stats: %w", err)
+	}
+	return s, nil
+}
+
 type auditRow struct {
 	At           time.Time
 	AdminEmail   string

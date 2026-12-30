@@ -20,10 +20,10 @@ Assumed reason: people use the app on both phone and TV, or switch phones, and t
 - Sync works station by station, not by uploading the whole library.
 - Publishing stations to Radio Browser will be removed from the app, so a station's ID will no longer change.
 - For a signed-in user the server is the source of truth, and the app adapts to the server's design.
-- The server alone decides what the account holds, and never relies on the app for it. The app sends what the user did, and takes over whatever the server answers. It never settles anything itself, and the user is never asked.
-- When two devices change the same thing, the first change to reach the server wins. Changes that do not clash are both kept.
-- A signed-in device that is behind cannot bring back a removed station by changing it, and loses the station too. What the user adds always counts.
-- Signing in joins the device's library with the account's and never deletes anything from the device, not even what was once removed from the account. Other sync services do the same.
+- The server alone decides what the account holds, and never relies on the app for it. The app sends what the user did, and takes over the server's answer, except where that would undo something the user did on that device. Then it asks (see "When both sides changed").
+- When two devices change the same thing, the account keeps the first change to reach the server, and the user of the other device chooses which one to keep. Changes that do not clash are both kept.
+- A signed-in device that is behind cannot bring back a removed station by changing it. If it has nothing unsent for the station, it loses the station too; otherwise the user chooses. What the user adds always counts.
+- Signing in joins the device's library with the account's and never deletes anything from the device, not even what was once removed from the account. Other sync services do the same. Where a station differs, the user chooses.
 - Each user has their own copy of a station, at most one per station ID.
 - Volume is not synced. It stays on each device.
 - Work goes step by step, starting with accounts, database, email and authentication.
@@ -170,7 +170,7 @@ Details that only make sense together are one field, so two devices cannot each 
 
 ### Applying changes
 
-An `edit` or `move` says what it was based on. If the account no longer has that, another device was first and the change is left out. The answer has the account's side, which the device takes over.
+An `edit` or `move` says what it was based on. If the account no longer has that, another device was first and the change is left out. The answer has the account's side. The app shows the user both and keeps its own until they choose (see "When both sides changed").
 
 | Change | Station is in the library | Station was removed, or never seen |
 |---|---|---|
@@ -191,10 +191,27 @@ An `edit` or `move` says what it was based on. If the account no longer has that
 ### First sync on a device
 
 1. The device syncs with `since: 0` and no changes, and gets the account's library. `removed` is empty.
-2. It takes over the answer like any other, so for a station that both have, the account's details and position are used.
+2. It adds the stations it lacks. For a station that both have, it uses the account's position. If the details differ, it keeps its own and asks the user (see "When both sides changed").
 3. It sends an `add` for each station that only it has, positioned after the account's last one.
 
-Both sides are joined without asking, and neither loses a station. If the account once removed a station that the device has, it comes back. The app forgets the account when signing out, so nobody can tell an old copy from a station added again on purpose, and losing one without warning would be worse than having to remove it twice. Sending the stations with `since: 0` gives the same result.
+Both sides are joined, and neither loses a station. If the account once removed a station that the device has, it comes back. The app forgets the account when signing out, so nobody can tell an old copy from a station added again on purpose, and losing one without warning would be worse than having to remove it twice. Sending the stations with `since: 0` gives the same result.
+
+### When both sides changed
+
+Decided on 2026-12-29: nothing the user did on a device is replaced or removed without asking. This is up to the app, and the server needs nothing for it. The app shows both versions in one review, like its import, when:
+
+- a station that both have differs at the first sync;
+- the same detail of a station was changed on the device and in the account;
+- another device removed a station that has unsent changes or new songs on this one.
+
+Until the user chooses, the device keeps its version and sends nothing about those details, or about a station removed elsewhere and its songs. Everything else keeps syncing.
+
+- **This device's version** is sent as an `edit` whose `from` is the account's version that the user saw. If the account has changed again by then, the edit is left out as usual, and the app asks again.
+- **The account's version** replaces the device's, and nothing is sent.
+- **Keeping a removed station** sends an `add` with the device's details, then a `star` for each of its songs there.
+- **Removing it** deletes the station, its songs and its schedules from the device.
+
+The app does not ask about the order of stations, where the account's counts, or about song titles. Signing out also forgets open questions, and the next first sync asks again.
 
 ### Tables
 
@@ -228,7 +245,7 @@ Tests against a real Postgres cover every cell of the tables above, repeated bat
 ### For step 3 to handle
 
 - Store unsent changes, the batch number, the last version and positions, and stop changing station IDs.
-- **Signing out and back in (decided):** the app syncs only while signed in. Removing or changing a station while signed out is never sent, but stations added then are, as part of the library at the next sign-in. Signing out or deleting the account keeps the device's stations but forgets the account's copy, the sync state and any unsent changes, including an unanswered batch. Signing in again, even to the same account, is a first sync (see "First sync on a device"), which joins both libraries and deletes nothing. Changed after a test where stations deleted while signed out were sent as removals on the next sign-in.
+- **Signing out and back in (decided):** the app syncs only while signed in. Removing a station while signed out is never sent, and changing one only if the user chooses that version at the next sign-in. Stations added then are sent, as part of the library. Signing out or deleting the account keeps the device's stations but forgets the account's copy, the sync state and any unsent changes, including an unanswered batch. Signing in again, even to the same account, is a first sync (see "First sync on a device"), which joins both libraries, deletes nothing, and asks the user where a station was changed while signed out. Changed after a test where stations deleted while signed out were sent as removals on the next sign-in.
 - **Expired session:** a session the server no longer accepts (expired, or signed out from another device or the admin pages) is not a sign-out. The app keeps its copy and unsent changes, and after signing in again resends an unanswered batch unchanged except for the new session's batch number.
 - **Signing in to a different account:** this is a first sync like any other, so the stations on the device are added to that account.
 
@@ -351,6 +368,7 @@ Server-rendered with `html/template` and one CSS file, both built into the binar
 
 | Page | Shows | Actions |
 |---|---|---|
+| `/admin/` | The dashboard (see below). Signing in leads here | |
 | `/admin/users` | Email, created, last active, stations, devices. Search by part of the email, 50 per page | |
 | `/admin/users/{id}` | The same, plus each device's name, created and last used | Sign a device out. Delete the account, confirmed by typing its email |
 | `/admin/users/{id}/stations` | The user's stations in their order: name, stream URL, country, tags, added. Read-only | |
@@ -359,6 +377,17 @@ Server-rendered with `html/template` and one CSS file, both built into the binar
 | `/admin/audit` | Admin actions, newest first, 50 per page | |
 
 The users and user pages show only station counts. Stations are on their own page, linked from the user's page, so that opening them is a deliberate step, and every view is recorded. Admins cannot change stations.
+
+### Dashboard
+
+Totals only, with no user named except in the last 10 audit log entries, so opening it is not recorded.
+
+- **Counts:** users, signed-in devices, stations and saved songs. A user is active if a device of theirs was used in the last 7 days.
+- **Sign-ups:** a bar for each of the last 30 UTC days, from when the existing accounts were created. A deleted account disappears from it. The server draws it as SVG, with the numbers in a table below.
+- **Emails sent today** in UTC, against the daily limit.
+- **Warnings,** on the page only: 80% of the daily email limit used, the limit reached, or 20 wrong emailed-code attempts from other networks in an hour.
+
+It uses only what is stored for other reasons (decided: no migration for now). There is no history of active users or emails: codes are deleted after a day, and a session keeps only when it was last used. That would need a table of daily totals.
 
 ### Audit log
 
@@ -401,7 +430,7 @@ The answer gains `tracks`, a list of `{"id", "track", "starred_at"}` sorted newe
 - **First sync on a device:** as for stations, both sides are joined. `removed_tracks` is empty, and the device sends a `star` for the songs that only it has.
 - **Same title twice:** the app cannot hold two songs of a station with the same title, ignoring case and outer spaces, but a corrected title or two devices can make them the same. The server then keeps the song that had the title before the batch, or else the first in the batch, and removes the other. It looks at the result of the whole batch, in which two songs may have swapped titles.
 - **Removing a station:** when a `remove` is applied, the server removes all songs of that station in the same step, also those the device does not know about. They come back in `removed_tracks` like any other removed song, so the app need not send an `unstar` for them. A song from a station that is not removed in the same batch needs its own `unstar`, for example if the station was refused with `library_full`.
-- **Saved too late:** a `star` for a station that another device removed, from a device that did not know yet (the removal is newer than its `since`), is not saved, and its ID comes back in `removed_tracks`. Otherwise the song would be left without its station. This is not about a device that is signing in, or one that adds the station in the same batch before the `star`.
+- **Saved too late:** a `star` for a station that another device removed, from a device that did not know yet (the removal is newer than its `since`), is not saved, and its ID comes back in `removed_tracks`. Otherwise the song would be left without its station. The app keeps the song and asks the user about the station (see "When both sides changed"). This is not about a device that is signing in, or one that adds the station in the same batch before the `star`.
 - **Saved after removing:** a station can be played without being in the library, so a `star` that comes after the `remove`, in the same batch or later, is saved. A station that is added back starts without its old songs.
 
 ### Table
@@ -425,7 +454,7 @@ One version counter covers stations and songs. That needs no second `since`, and
 
 ## Step 8: public pages
 
-Everything is served from one address, `radiocloudnetwork.com` (decided): the API under `/v1`, `/device`, `/admin`, and public pages for people. Until the domain is moved, the server still runs on `api.radiocloudnetwork.com`.
+Everything is served from one address, `radiocloudnetwork.com` (decided): the API under `/v1`, `/device`, `/admin`, and public pages for people. It replaced `api.radiocloudnetwork.com` on 2026-12-28, before any app release used that.
 
 - `/`: a short page about the service, with a list of the apps that work with it.
 - `/privacy`: the privacy policy for the service only; each app needs its own. It must be changed along with what is stored or who hosts it.
